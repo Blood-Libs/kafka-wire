@@ -1,0 +1,1085 @@
+/// Core Apache Kafka data-plane messages:
+/// - `ProduceRequest` / `ProduceResponse` (API key 0, v3–v9, flexible >= v9)
+/// - `FetchRequest` / `FetchResponse` (API key 1, v4–v12, flexible >= v12)
+///
+/// Raw record payloads (`PartitionProduceData.records` and `FetchPartitionData.records`) are
+/// carried as `Option<Vec<u8>>` and can be parsed/verified directly via `RecordBatchReader`
+/// or `RecordBatch.decode`.
+namespace kafka_wire
+
+// ===========================================================================
+// 3. Produce (API Key 0, v3–v9; flexible >= 9)
+// ===========================================================================
+
+/// Per-partition data in `ProduceRequest`.
+@derive(Eq, Show)
+pub struct PartitionProduceData {
+    pub index: i32
+    /// Raw RecordBatch bytes (`Option<Vec<u8>>`).
+    pub records: Option<Vec<u8>>
+    pub tagged_fields: Vec<TaggedField>
+}
+
+priv fn PartitionProduceData.decode(mut r: Reader, version: i16) -> PartitionProduceData fails { KafkaError } {
+    let flexible: bool = version >= 9i16
+    let index: i32 = r.read_i32()?
+    let records: Option<Vec<u8>> = r.read_flex_nullable_bytes(flexible)?
+    let tagged_fields: Vec<TaggedField> = if flexible {
+        r.read_tagged_fields()?
+    } else {
+        []
+    }
+    PartitionProduceData { index, records, tagged_fields }
+}
+
+priv fn PartitionProduceData.encode(p: PartitionProduceData, mut w: Writer, version: i16) fails { KafkaError } {
+    let flexible: bool = version >= 9i16
+    w.write_i32(p.index)
+    w.write_flex_nullable_bytes(p.records, flexible)?
+    if flexible {
+        w.write_tagged_fields(p.tagged_fields)?
+    }
+}
+
+/// Per-topic data in `ProduceRequest`.
+@derive(Eq, Show)
+pub struct TopicProduceData {
+    pub name: str
+    pub partition_data: Vec<PartitionProduceData>
+    pub tagged_fields: Vec<TaggedField>
+}
+
+priv fn TopicProduceData.decode(mut r: Reader, version: i16) -> TopicProduceData fails { KafkaError } {
+    let flexible: bool = version >= 9i16
+    let name: str = r.read_flex_string(flexible)?
+    let n_parts: u32 = r.read_flex_array_len(flexible)?
+    let partition_data: Vec<PartitionProduceData> = Vec.with_capacity<PartitionProduceData>(n_parts.to_u64())
+    let i: u32 = 0u32
+    while i < n_parts {
+        partition_data.push(PartitionProduceData.decode(mut r, version)?)
+        i += 1u32
+    }
+    let tagged_fields: Vec<TaggedField> = if flexible {
+        r.read_tagged_fields()?
+    } else {
+        []
+    }
+    TopicProduceData { name, partition_data, tagged_fields }
+}
+
+priv fn TopicProduceData.encode(t: TopicProduceData, mut w: Writer, version: i16) fails { KafkaError } {
+    let flexible: bool = version >= 9i16
+    w.write_flex_string(t.name, flexible)?
+    w.write_flex_array_len(t.partition_data.len(), flexible)?
+    let i: u64 = 0u64
+    while i < t.partition_data.len() {
+        t.partition_data[i].encode(mut w, version)?
+        i += 1u64
+    }
+    if flexible {
+        w.write_tagged_fields(t.tagged_fields)?
+    }
+}
+
+/// `ProduceRequest` (API key 0, supported versions v3–v9).
+@derive(Eq, Show)
+pub struct ProduceRequest {
+    pub transactional_id: Option<str>
+    pub acks: i16
+    pub timeout_ms: i32
+    pub topic_data: Vec<TopicProduceData>
+    pub tagged_fields: Vec<TaggedField>
+}
+
+/// Construct a default `ProduceRequest`.
+pub fn ProduceRequest.default() -> ProduceRequest {
+    ProduceRequest {
+        transactional_id: .None,
+        acks: 0i16,
+        timeout_ms: 0i32,
+        topic_data: [],
+        tagged_fields: [],
+    }
+}
+
+/// RequestHeader version for `ProduceRequest` (`2` for v9+, `1` for v3–v8).
+pub fn ProduceRequest.header_version(version: i16) -> i16 {
+    if version >= 9i16 { 2i16 } else { 1i16 }
+}
+
+/// Decode `ProduceRequest` for `version` (`3..=9`).
+pub fn ProduceRequest.decode(mut r: Reader, version: i16) -> ProduceRequest fails { KafkaError } {
+    if version < 3i16 || version > 9i16 {
+        fail .UnsupportedVersion { api_key: 0i16, version }
+    }
+    let flexible: bool = version >= 9i16
+    let transactional_id: Option<str> = r.read_flex_nullable_string(flexible)?
+    let acks: i16 = r.read_i16()?
+    let timeout_ms: i32 = r.read_i32()?
+    let n_topics: u32 = r.read_flex_array_len(flexible)?
+    let topic_data: Vec<TopicProduceData> = Vec.with_capacity<TopicProduceData>(n_topics.to_u64())
+    let i: u32 = 0u32
+    while i < n_topics {
+        topic_data.push(TopicProduceData.decode(mut r, version)?)
+        i += 1u32
+    }
+    let tagged_fields: Vec<TaggedField> = if flexible {
+        r.read_tagged_fields()?
+    } else {
+        []
+    }
+    ProduceRequest {
+        transactional_id,
+        acks,
+        timeout_ms,
+        topic_data,
+        tagged_fields,
+    }
+}
+
+/// Encode `ProduceRequest` for `version` (`3..=9`).
+pub fn ProduceRequest.encode(req: ProduceRequest, mut w: Writer, version: i16) fails { KafkaError } {
+    if version < 3i16 || version > 9i16 {
+        fail .UnsupportedVersion { api_key: 0i16, version }
+    }
+    let flexible: bool = version >= 9i16
+    w.write_flex_nullable_string(req.transactional_id, flexible)?
+    w.write_i16(req.acks)
+    w.write_i32(req.timeout_ms)
+    w.write_flex_array_len(req.topic_data.len(), flexible)?
+    let i: u64 = 0u64
+    while i < req.topic_data.len() {
+        req.topic_data[i].encode(mut w, version)?
+        i += 1u64
+    }
+    if flexible {
+        w.write_tagged_fields(req.tagged_fields)?
+    }
+}
+
+/// Per-record error entry in `PartitionProduceResponse` (v8–v9).
+@derive(Eq, Show)
+pub struct BatchIndexAndErrorMessage {
+    pub batch_index: i32
+    pub batch_index_error_message: Option<str>
+    pub tagged_fields: Vec<TaggedField>
+}
+
+priv fn BatchIndexAndErrorMessage.decode(mut r: Reader, version: i16) -> BatchIndexAndErrorMessage fails { KafkaError } {
+    let flexible: bool = version >= 9i16
+    let batch_index: i32 = r.read_i32()?
+    let batch_index_error_message: Option<str> = r.read_flex_nullable_string(flexible)?
+    let tagged_fields: Vec<TaggedField> = if flexible {
+        r.read_tagged_fields()?
+    } else {
+        []
+    }
+    BatchIndexAndErrorMessage { batch_index, batch_index_error_message, tagged_fields }
+}
+
+priv fn BatchIndexAndErrorMessage.encode(e: BatchIndexAndErrorMessage, mut w: Writer, version: i16) fails { KafkaError } {
+    let flexible: bool = version >= 9i16
+    w.write_i32(e.batch_index)
+    w.write_flex_nullable_string(e.batch_index_error_message, flexible)?
+    if flexible {
+        w.write_tagged_fields(e.tagged_fields)?
+    }
+}
+
+/// Per-partition response in `ProduceResponse`.
+@derive(Eq, Show)
+pub struct PartitionProduceResponse {
+    pub index: i32
+    pub error_code: i16
+    pub base_offset: i64
+    pub log_append_time_ms: i64
+    /// Supported in v5+.
+    pub log_start_offset: i64
+    /// Supported in v8+.
+    pub record_errors: Vec<BatchIndexAndErrorMessage>
+    /// Supported in v8+.
+    pub error_message: Option<str>
+    pub tagged_fields: Vec<TaggedField>
+}
+
+priv fn PartitionProduceResponse.decode(mut r: Reader, version: i16) -> PartitionProduceResponse fails { KafkaError } {
+    let flexible: bool = version >= 9i16
+    let index: i32 = r.read_i32()?
+    let error_code: i16 = r.read_i16()?
+    let base_offset: i64 = r.read_i64()?
+    let log_append_time_ms: i64 = r.read_i64()?
+    let log_start_offset: i64 = if version >= 5i16 {
+        r.read_i64()?
+    } else {
+        -1i64
+    }
+    let record_errors: Vec<BatchIndexAndErrorMessage> = if version >= 8i16 {
+        let cnt: u32 = r.read_flex_array_len(flexible)?
+        let list: Vec<BatchIndexAndErrorMessage> = Vec.with_capacity<BatchIndexAndErrorMessage>(cnt.to_u64())
+        let i: u32 = 0u32
+        while i < cnt {
+            list.push(BatchIndexAndErrorMessage.decode(mut r, version)?)
+            i += 1u32
+        }
+        list
+    } else {
+        []
+    }
+    let error_message: Option<str> = if version >= 8i16 {
+        r.read_flex_nullable_string(flexible)?
+    } else {
+        .None
+    }
+    let tagged_fields: Vec<TaggedField> = if flexible {
+        r.read_tagged_fields()?
+    } else {
+        []
+    }
+    PartitionProduceResponse {
+        index,
+        error_code,
+        base_offset,
+        log_append_time_ms,
+        log_start_offset,
+        record_errors,
+        error_message,
+        tagged_fields,
+    }
+}
+
+priv fn PartitionProduceResponse.encode(p: PartitionProduceResponse, mut w: Writer, version: i16) fails { KafkaError } {
+    let flexible: bool = version >= 9i16
+    w.write_i32(p.index)
+    w.write_i16(p.error_code)
+    w.write_i64(p.base_offset)
+    w.write_i64(p.log_append_time_ms)
+    if version >= 5i16 {
+        w.write_i64(p.log_start_offset)
+    }
+    if version >= 8i16 {
+        w.write_flex_array_len(p.record_errors.len(), flexible)?
+        let i: u64 = 0u64
+        while i < p.record_errors.len() {
+            p.record_errors[i].encode(mut w, version)?
+            i += 1u64
+        }
+        w.write_flex_nullable_string(p.error_message, flexible)?
+    }
+    if flexible {
+        w.write_tagged_fields(p.tagged_fields)?
+    }
+}
+
+/// Per-topic response in `ProduceResponse`.
+@derive(Eq, Show)
+pub struct TopicProduceResponse {
+    pub name: str
+    pub partition_responses: Vec<PartitionProduceResponse>
+    pub tagged_fields: Vec<TaggedField>
+}
+
+priv fn TopicProduceResponse.decode(mut r: Reader, version: i16) -> TopicProduceResponse fails { KafkaError } {
+    let flexible: bool = version >= 9i16
+    let name: str = r.read_flex_string(flexible)?
+    let n_parts: u32 = r.read_flex_array_len(flexible)?
+    let partition_responses: Vec<PartitionProduceResponse> = Vec.with_capacity<PartitionProduceResponse>(n_parts.to_u64())
+    let i: u32 = 0u32
+    while i < n_parts {
+        partition_responses.push(PartitionProduceResponse.decode(mut r, version)?)
+        i += 1u32
+    }
+    let tagged_fields: Vec<TaggedField> = if flexible {
+        r.read_tagged_fields()?
+    } else {
+        []
+    }
+    TopicProduceResponse { name, partition_responses, tagged_fields }
+}
+
+priv fn TopicProduceResponse.encode(t: TopicProduceResponse, mut w: Writer, version: i16) fails { KafkaError } {
+    let flexible: bool = version >= 9i16
+    w.write_flex_string(t.name, flexible)?
+    w.write_flex_array_len(t.partition_responses.len(), flexible)?
+    let i: u64 = 0u64
+    while i < t.partition_responses.len() {
+        t.partition_responses[i].encode(mut w, version)?
+        i += 1u64
+    }
+    if flexible {
+        w.write_tagged_fields(t.tagged_fields)?
+    }
+}
+
+/// `ProduceResponse` (API key 0, supported versions v3–v9).
+@derive(Eq, Show)
+pub struct ProduceResponse {
+    pub responses: Vec<TopicProduceResponse>
+    pub throttle_time_ms: i32
+    pub tagged_fields: Vec<TaggedField>
+}
+
+/// Construct a default `ProduceResponse`.
+pub fn ProduceResponse.default() -> ProduceResponse {
+    ProduceResponse {
+        responses: [],
+        throttle_time_ms: 0i32,
+        tagged_fields: [],
+    }
+}
+
+/// ResponseHeader version for `ProduceResponse` (`1` for v9+, `0` for v3–v8).
+pub fn ProduceResponse.header_version(version: i16) -> i16 {
+    if version >= 9i16 { 1i16 } else { 0i16 }
+}
+
+/// Decode `ProduceResponse` for `version` (`3..=9`).
+pub fn ProduceResponse.decode(mut r: Reader, version: i16) -> ProduceResponse fails { KafkaError } {
+    if version < 3i16 || version > 9i16 {
+        fail .UnsupportedVersion { api_key: 0i16, version }
+    }
+    let flexible: bool = version >= 9i16
+    let n_resp: u32 = r.read_flex_array_len(flexible)?
+    let responses: Vec<TopicProduceResponse> = Vec.with_capacity<TopicProduceResponse>(n_resp.to_u64())
+    let i: u32 = 0u32
+    while i < n_resp {
+        responses.push(TopicProduceResponse.decode(mut r, version)?)
+        i += 1u32
+    }
+    let throttle_time_ms: i32 = r.read_i32()?
+    let tagged_fields: Vec<TaggedField> = if flexible {
+        r.read_tagged_fields()?
+    } else {
+        []
+    }
+    ProduceResponse { responses, throttle_time_ms, tagged_fields }
+}
+
+/// Encode `ProduceResponse` for `version` (`3..=9`).
+pub fn ProduceResponse.encode(resp: ProduceResponse, mut w: Writer, version: i16) fails { KafkaError } {
+    if version < 3i16 || version > 9i16 {
+        fail .UnsupportedVersion { api_key: 0i16, version }
+    }
+    let flexible: bool = version >= 9i16
+    w.write_flex_array_len(resp.responses.len(), flexible)?
+    let i: u64 = 0u64
+    while i < resp.responses.len() {
+        resp.responses[i].encode(mut w, version)?
+        i += 1u64
+    }
+    w.write_i32(resp.throttle_time_ms)
+    if flexible {
+        w.write_tagged_fields(resp.tagged_fields)?
+    }
+}
+
+// ===========================================================================
+// 4. Fetch (API Key 1, v4–v12; flexible >= 12)
+// ===========================================================================
+
+/// Per-partition request in `FetchRequest`.
+@derive(Eq, Show)
+pub struct FetchPartition {
+    pub partition: i32
+    /// Supported in v9+ (default `-1`).
+    pub current_leader_epoch: i32
+    pub fetch_offset: i64
+    /// Supported in v12+ (default `-1`).
+    pub last_fetched_epoch: i32
+    /// Supported in v5+ (default `-1`).
+    pub log_start_offset: i64
+    pub partition_max_bytes: i32
+    pub tagged_fields: Vec<TaggedField>
+}
+
+priv fn FetchPartition.decode(mut r: Reader, version: i16) -> FetchPartition fails { KafkaError } {
+    let flexible: bool = version >= 12i16
+    let partition: i32 = r.read_i32()?
+    let current_leader_epoch: i32 = if version >= 9i16 {
+        r.read_i32()?
+    } else {
+        -1i32
+    }
+    let fetch_offset: i64 = r.read_i64()?
+    let last_fetched_epoch: i32 = if version >= 12i16 {
+        r.read_i32()?
+    } else {
+        -1i32
+    }
+    let log_start_offset: i64 = if version >= 5i16 {
+        r.read_i64()?
+    } else {
+        -1i64
+    }
+    let partition_max_bytes: i32 = r.read_i32()?
+    let tagged_fields: Vec<TaggedField> = if flexible {
+        r.read_tagged_fields()?
+    } else {
+        []
+    }
+    FetchPartition {
+        partition,
+        current_leader_epoch,
+        fetch_offset,
+        last_fetched_epoch,
+        log_start_offset,
+        partition_max_bytes,
+        tagged_fields,
+    }
+}
+
+priv fn FetchPartition.encode(p: FetchPartition, mut w: Writer, version: i16) fails { KafkaError } {
+    let flexible: bool = version >= 12i16
+    w.write_i32(p.partition)
+    if version >= 9i16 {
+        w.write_i32(p.current_leader_epoch)
+    }
+    w.write_i64(p.fetch_offset)
+    if version >= 12i16 {
+        w.write_i32(p.last_fetched_epoch)
+    } else if p.last_fetched_epoch != -1i32 {
+        fail .InvalidFieldForVersion { api_key: 1i16, version }
+    }
+    if version >= 5i16 {
+        w.write_i64(p.log_start_offset)
+    }
+    w.write_i32(p.partition_max_bytes)
+    if flexible {
+        w.write_tagged_fields(p.tagged_fields)?
+    }
+}
+
+/// Per-topic request in `FetchRequest`.
+@derive(Eq, Show)
+pub struct FetchTopic {
+    pub topic: str
+    pub partitions: Vec<FetchPartition>
+    pub tagged_fields: Vec<TaggedField>
+}
+
+priv fn FetchTopic.decode(mut r: Reader, version: i16) -> FetchTopic fails { KafkaError } {
+    let flexible: bool = version >= 12i16
+    let topic: str = r.read_flex_string(flexible)?
+    let n_parts: u32 = r.read_flex_array_len(flexible)?
+    let partitions: Vec<FetchPartition> = Vec.with_capacity<FetchPartition>(n_parts.to_u64())
+    let i: u32 = 0u32
+    while i < n_parts {
+        partitions.push(FetchPartition.decode(mut r, version)?)
+        i += 1u32
+    }
+    let tagged_fields: Vec<TaggedField> = if flexible {
+        r.read_tagged_fields()?
+    } else {
+        []
+    }
+    FetchTopic { topic, partitions, tagged_fields }
+}
+
+priv fn FetchTopic.encode(t: FetchTopic, mut w: Writer, version: i16) fails { KafkaError } {
+    let flexible: bool = version >= 12i16
+    w.write_flex_string(t.topic, flexible)?
+    w.write_flex_array_len(t.partitions.len(), flexible)?
+    let i: u64 = 0u64
+    while i < t.partitions.len() {
+        t.partitions[i].encode(mut w, version)?
+        i += 1u64
+    }
+    if flexible {
+        w.write_tagged_fields(t.tagged_fields)?
+    }
+}
+
+/// Partition list removed from an incremental fetch session (v7+).
+@derive(Eq, Show)
+pub struct ForgottenTopic {
+    pub topic: str
+    pub partitions: Vec<i32>
+    pub tagged_fields: Vec<TaggedField>
+}
+
+priv fn ForgottenTopic.decode(mut r: Reader, version: i16) -> ForgottenTopic fails { KafkaError } {
+    let flexible: bool = version >= 12i16
+    let topic: str = r.read_flex_string(flexible)?
+    let partitions: Vec<i32> = read_i32_array(mut r, flexible)?
+    let tagged_fields: Vec<TaggedField> = if flexible {
+        r.read_tagged_fields()?
+    } else {
+        []
+    }
+    ForgottenTopic { topic, partitions, tagged_fields }
+}
+
+priv fn ForgottenTopic.encode(t: ForgottenTopic, mut w: Writer, version: i16) fails { KafkaError } {
+    let flexible: bool = version >= 12i16
+    w.write_flex_string(t.topic, flexible)?
+    write_i32_array(mut w, t.partitions, flexible)?
+    if flexible {
+        w.write_tagged_fields(t.tagged_fields)?
+    }
+}
+
+/// `FetchRequest` (API key 1, supported versions v4–v12).
+@derive(Eq, Show)
+pub struct FetchRequest {
+    pub replica_id: i32
+    pub max_wait_ms: i32
+    pub min_bytes: i32
+    pub max_bytes: i32
+    pub isolation_level: i8
+    /// Supported in v7+.
+    pub session_id: i32
+    /// Supported in v7+ (default `-1`).
+    pub session_epoch: i32
+    pub topics: Vec<FetchTopic>
+    /// Supported in v7+.
+    pub forgotten_topics_data: Vec<ForgottenTopic>
+    /// Supported in v11+.
+    pub rack_id: str
+    /// Tagged field 0 in v12+.
+    pub cluster_id: Option<str>
+    /// Unknown tagged fields (`tag >= 1`) in v12+.
+    pub tagged_fields: Vec<TaggedField>
+}
+
+/// Construct a default consumer `FetchRequest`.
+pub fn FetchRequest.default() -> FetchRequest {
+    FetchRequest {
+        replica_id: -1i32,
+        max_wait_ms: 0i32,
+        min_bytes: 0i32,
+        max_bytes: 0x7FFF_FFFFi32,
+        isolation_level: 0i8,
+        session_id: 0i32,
+        session_epoch: -1i32,
+        topics: [],
+        forgotten_topics_data: [],
+        rack_id: "",
+        cluster_id: .None,
+        tagged_fields: [],
+    }
+}
+
+/// RequestHeader version for `FetchRequest` (`2` for v12+, `1` for v4–v11).
+pub fn FetchRequest.header_version(version: i16) -> i16 {
+    if version >= 12i16 { 2i16 } else { 1i16 }
+}
+
+/// Decode `FetchRequest` for `version` (`4..=12`).
+pub fn FetchRequest.decode(mut r: Reader, version: i16) -> FetchRequest fails { KafkaError } {
+    if version < 4i16 || version > 12i16 {
+        fail .UnsupportedVersion { api_key: 1i16, version }
+    }
+    let flexible: bool = version >= 12i16
+    let replica_id: i32 = r.read_i32()?
+    let max_wait_ms: i32 = r.read_i32()?
+    let min_bytes: i32 = r.read_i32()?
+    let max_bytes: i32 = r.read_i32()?
+    let isolation_level: i8 = r.read_i8()?
+    let session_id: i32 = if version >= 7i16 { r.read_i32()? } else { 0i32 }
+    let session_epoch: i32 = if version >= 7i16 { r.read_i32()? } else { -1i32 }
+    let n_topics: u32 = r.read_flex_array_len(flexible)?
+    let topics: Vec<FetchTopic> = Vec.with_capacity<FetchTopic>(n_topics.to_u64())
+    let i: u32 = 0u32
+    while i < n_topics {
+        topics.push(FetchTopic.decode(mut r, version)?)
+        i += 1u32
+    }
+    let forgotten_topics_data: Vec<ForgottenTopic> = if version >= 7i16 {
+        let n_fg: u32 = r.read_flex_array_len(flexible)?
+        let list: Vec<ForgottenTopic> = Vec.with_capacity<ForgottenTopic>(n_fg.to_u64())
+        let j: u32 = 0u32
+        while j < n_fg {
+            list.push(ForgottenTopic.decode(mut r, version)?)
+            j += 1u32
+        }
+        list
+    } else {
+        []
+    }
+    let rack_id: str = if version >= 11i16 {
+        r.read_flex_string(flexible)?
+    } else {
+        ""
+    }
+    let cluster_id: Option<str> = .None
+    let tagged_fields: Vec<TaggedField> = []
+    if flexible {
+        let num_tags: u32 = r.read_uvarint()?
+        if num_tags > r.limits().max_tagged_fields {
+            fail .SizeLimit { size: num_tags.to_u64(), limit: r.limits().max_tagged_fields.to_u64() }
+        }
+        let prev_tag: u32 = 0u32
+        let ti: u32 = 0u32
+        while ti < num_tags {
+            let tag: u32 = r.read_uvarint()?
+            if ti > 0u32 && tag <= prev_tag {
+                fail .InvalidTaggedFieldOrder { prev_tag, tag }
+            }
+            prev_tag = tag
+            let sz: u32 = r.read_uvarint()?
+            let slice: [u8] = r.read_slice(sz.to_u64())?
+            match tag {
+                0u32 => {
+                    let sr: Reader = Reader.with_limits(slice, r.limits())
+                    cluster_id = sr.read_compact_nullable_string()?
+                    sr.ensure_empty()?
+                },
+                _ => tagged_fields.push(TaggedField { tag, data: copy_slice_vec(slice) }),
+            }
+            ti += 1u32
+        }
+    }
+    FetchRequest {
+        replica_id,
+        max_wait_ms,
+        min_bytes,
+        max_bytes,
+        isolation_level,
+        session_id,
+        session_epoch,
+        topics,
+        forgotten_topics_data,
+        rack_id,
+        cluster_id,
+        tagged_fields,
+    }
+}
+
+/// Encode `FetchRequest` for `version` (`4..=12`).
+pub fn FetchRequest.encode(req: FetchRequest, mut w: Writer, version: i16) fails { KafkaError } {
+    if version < 4i16 || version > 12i16 {
+        fail .UnsupportedVersion { api_key: 1i16, version }
+    }
+    let flexible: bool = version >= 12i16
+    w.write_i32(req.replica_id)
+    w.write_i32(req.max_wait_ms)
+    w.write_i32(req.min_bytes)
+    w.write_i32(req.max_bytes)
+    w.write_i8(req.isolation_level)
+    if version >= 7i16 {
+        w.write_i32(req.session_id)
+        w.write_i32(req.session_epoch)
+    }
+    w.write_flex_array_len(req.topics.len(), flexible)?
+    let i: u64 = 0u64
+    while i < req.topics.len() {
+        req.topics[i].encode(mut w, version)?
+        i += 1u64
+    }
+    if version >= 7i16 {
+        w.write_flex_array_len(req.forgotten_topics_data.len(), flexible)?
+        let j: u64 = 0u64
+        while j < req.forgotten_topics_data.len() {
+            req.forgotten_topics_data[j].encode(mut w, version)?
+            j += 1u64
+        }
+    } else if !req.forgotten_topics_data.is_empty() {
+        fail .InvalidFieldForVersion { api_key: 1i16, version }
+    }
+    if version >= 11i16 {
+        w.write_flex_string(req.rack_id, flexible)?
+    }
+    if flexible {
+        let num_tags: u64 = req.tagged_fields.len()
+        if req.cluster_id.is_some() {
+            num_tags += 1u64
+        }
+        w.write_uvarint(num_tags.to_u32())
+        if req.cluster_id.is_some() {
+            let tmp: Writer = Writer.new()
+            tmp.write_compact_nullable_string(req.cluster_id)?
+            w.write_uvarint(0u32)
+            w.write_uvarint(tmp.len().to_u32())
+            w.write_raw(tmp.as_bytes())
+        }
+        write_unknown_tagged_from(mut w, req.tagged_fields, 1u32)?
+    }
+}
+
+/// Aborted transaction metadata in `FetchPartitionData`.
+@derive(Eq, Show)
+pub struct AbortedTransaction {
+    pub producer_id: i64
+    pub first_offset: i64
+    pub tagged_fields: Vec<TaggedField>
+}
+
+priv fn AbortedTransaction.decode(mut r: Reader, version: i16) -> AbortedTransaction fails { KafkaError } {
+    let flexible: bool = version >= 12i16
+    let producer_id: i64 = r.read_i64()?
+    let first_offset: i64 = r.read_i64()?
+    let tagged_fields: Vec<TaggedField> = if flexible {
+        r.read_tagged_fields()?
+    } else {
+        []
+    }
+    AbortedTransaction { producer_id, first_offset, tagged_fields }
+}
+
+priv fn AbortedTransaction.encode(a: AbortedTransaction, mut w: Writer, version: i16) fails { KafkaError } {
+    let flexible: bool = version >= 12i16
+    w.write_i64(a.producer_id)
+    w.write_i64(a.first_offset)
+    if flexible {
+        w.write_tagged_fields(a.tagged_fields)?
+    }
+}
+
+/// Diverging epoch range in `FetchPartitionData` v12+ (tagged field 0).
+@derive(Eq, Show)
+pub struct EpochEndOffset {
+    pub epoch: i32
+    pub end_offset: i64
+    pub tagged_fields: Vec<TaggedField>
+}
+
+priv fn EpochEndOffset.decode(mut r: Reader) -> EpochEndOffset fails { KafkaError } {
+    let epoch: i32 = r.read_i32()?
+    let end_offset: i64 = r.read_i64()?
+    let tagged_fields: Vec<TaggedField> = r.read_tagged_fields()?
+    EpochEndOffset { epoch, end_offset, tagged_fields }
+}
+
+priv fn EpochEndOffset.encode(e: EpochEndOffset, mut w: Writer) fails { KafkaError } {
+    w.write_i32(e.epoch)
+    w.write_i64(e.end_offset)
+    w.write_tagged_fields(e.tagged_fields)?
+}
+
+/// Current leader info in `FetchPartitionData` v12+ (tagged field 1).
+@derive(Eq, Show)
+pub struct LeaderIdAndEpoch {
+    pub leader_id: i32
+    pub leader_epoch: i32
+    pub tagged_fields: Vec<TaggedField>
+}
+
+priv fn LeaderIdAndEpoch.decode(mut r: Reader) -> LeaderIdAndEpoch fails { KafkaError } {
+    let leader_id: i32 = r.read_i32()?
+    let leader_epoch: i32 = r.read_i32()?
+    let tagged_fields: Vec<TaggedField> = r.read_tagged_fields()?
+    LeaderIdAndEpoch { leader_id, leader_epoch, tagged_fields }
+}
+
+priv fn LeaderIdAndEpoch.encode(l: LeaderIdAndEpoch, mut w: Writer) fails { KafkaError } {
+    w.write_i32(l.leader_id)
+    w.write_i32(l.leader_epoch)
+    w.write_tagged_fields(l.tagged_fields)?
+}
+
+/// Snapshot identifier in `FetchPartitionData` v12+ (tagged field 2).
+@derive(Eq, Show)
+pub struct SnapshotId {
+    pub end_offset: i64
+    pub epoch: i32
+    pub tagged_fields: Vec<TaggedField>
+}
+
+priv fn SnapshotId.decode(mut r: Reader) -> SnapshotId fails { KafkaError } {
+    let end_offset: i64 = r.read_i64()?
+    let epoch: i32 = r.read_i32()?
+    let tagged_fields: Vec<TaggedField> = r.read_tagged_fields()?
+    SnapshotId { end_offset, epoch, tagged_fields }
+}
+
+priv fn SnapshotId.encode(s: SnapshotId, mut w: Writer) fails { KafkaError } {
+    w.write_i64(s.end_offset)
+    w.write_i32(s.epoch)
+    w.write_tagged_fields(s.tagged_fields)?
+}
+
+/// Per-partition response in `FetchResponse`.
+@derive(Eq, Show)
+pub struct FetchPartitionData {
+    pub partition_index: i32
+    pub error_code: i16
+    pub high_watermark: i64
+    pub last_stable_offset: i64
+    /// Supported in v5+ (default `-1`).
+    pub log_start_offset: i64
+    /// Tagged field 0 in v12+.
+    pub diverging_epoch: Option<EpochEndOffset>
+    /// Tagged field 1 in v12+.
+    pub current_leader: Option<LeaderIdAndEpoch>
+    /// Tagged field 2 in v12+.
+    pub snapshot_id: Option<SnapshotId>
+    pub aborted_transactions: Option<Vec<AbortedTransaction>>
+    /// Supported in v11+ (default `-1`).
+    pub preferred_read_replica: i32
+    /// Raw RecordBatch bytes.
+    pub records: Option<Vec<u8>>
+    /// Unknown tagged fields (`tag >= 3`) in v12+.
+    pub tagged_fields: Vec<TaggedField>
+}
+
+priv fn FetchPartitionData.decode(mut r: Reader, version: i16) -> FetchPartitionData fails { KafkaError } {
+    let flexible: bool = version >= 12i16
+    let partition_index: i32 = r.read_i32()?
+    let error_code: i16 = r.read_i16()?
+    let high_watermark: i64 = r.read_i64()?
+    let last_stable_offset: i64 = r.read_i64()?
+    let log_start_offset: i64 = if version >= 5i16 {
+        r.read_i64()?
+    } else {
+        -1i64
+    }
+    let aborted_transactions: Option<Vec<AbortedTransaction>> = match r.read_flex_nullable_array_len(flexible)? {
+        .None => .None,
+        .Some(cnt) => {
+            let list: Vec<AbortedTransaction> = Vec.with_capacity<AbortedTransaction>(cnt.to_u64())
+            let i: u32 = 0u32
+            while i < cnt {
+                list.push(AbortedTransaction.decode(mut r, version)?)
+                i += 1u32
+            }
+            .Some(list)
+        },
+    }
+    let preferred_read_replica: i32 = if version >= 11i16 {
+        r.read_i32()?
+    } else {
+        -1i32
+    }
+    let records: Option<Vec<u8>> = r.read_flex_nullable_bytes(flexible)?
+    let diverging_epoch: Option<EpochEndOffset> = .None
+    let current_leader: Option<LeaderIdAndEpoch> = .None
+    let snapshot_id: Option<SnapshotId> = .None
+    let tagged_fields: Vec<TaggedField> = []
+    if flexible {
+        let num_tags: u32 = r.read_uvarint()?
+        if num_tags > r.limits().max_tagged_fields {
+            fail .SizeLimit { size: num_tags.to_u64(), limit: r.limits().max_tagged_fields.to_u64() }
+        }
+        let prev_tag: u32 = 0u32
+        let ti: u32 = 0u32
+        while ti < num_tags {
+            let tag: u32 = r.read_uvarint()?
+            if ti > 0u32 && tag <= prev_tag {
+                fail .InvalidTaggedFieldOrder { prev_tag, tag }
+            }
+            prev_tag = tag
+            let sz: u32 = r.read_uvarint()?
+            let slice: [u8] = r.read_slice(sz.to_u64())?
+            match tag {
+                0u32 => {
+                    let sr: Reader = Reader.with_limits(slice, r.limits())
+                    diverging_epoch = .Some(EpochEndOffset.decode(mut sr)?)
+                    sr.ensure_empty()?
+                },
+                1u32 => {
+                    let sr: Reader = Reader.with_limits(slice, r.limits())
+                    current_leader = .Some(LeaderIdAndEpoch.decode(mut sr)?)
+                    sr.ensure_empty()?
+                },
+                2u32 => {
+                    let sr: Reader = Reader.with_limits(slice, r.limits())
+                    snapshot_id = .Some(SnapshotId.decode(mut sr)?)
+                    sr.ensure_empty()?
+                },
+                _ => tagged_fields.push(TaggedField { tag, data: copy_slice_vec(slice) }),
+            }
+            ti += 1u32
+        }
+    }
+    FetchPartitionData {
+        partition_index,
+        error_code,
+        high_watermark,
+        last_stable_offset,
+        log_start_offset,
+        diverging_epoch,
+        current_leader,
+        snapshot_id,
+        aborted_transactions,
+        preferred_read_replica,
+        records,
+        tagged_fields,
+    }
+}
+
+priv fn FetchPartitionData.encode(p: FetchPartitionData, mut w: Writer, version: i16) fails { KafkaError } {
+    let flexible: bool = version >= 12i16
+    w.write_i32(p.partition_index)
+    w.write_i16(p.error_code)
+    w.write_i64(p.high_watermark)
+    w.write_i64(p.last_stable_offset)
+    if version >= 5i16 {
+        w.write_i64(p.log_start_offset)
+    }
+    match p.aborted_transactions {
+        .None => w.write_flex_nullable_array_len(.None, flexible)?,
+        .Some(list) => {
+            w.write_flex_nullable_array_len(.Some(list.len()), flexible)?
+            let i: u64 = 0u64
+            while i < list.len() {
+                list[i].encode(mut w, version)?
+                i += 1u64
+            }
+        },
+    }
+    if version >= 11i16 {
+        w.write_i32(p.preferred_read_replica)
+    } else if p.preferred_read_replica != -1i32 {
+        fail .InvalidFieldForVersion { api_key: 1i16, version }
+    }
+    w.write_flex_nullable_bytes(p.records, flexible)?
+    if flexible {
+        let num_tags: u64 = p.tagged_fields.len()
+        if p.diverging_epoch.is_some() { num_tags += 1u64 }
+        if p.current_leader.is_some() { num_tags += 1u64 }
+        if p.snapshot_id.is_some() { num_tags += 1u64 }
+        w.write_uvarint(num_tags.to_u32())
+        match p.diverging_epoch {
+            .Some(de) => {
+                let tmp: Writer = Writer.new()
+                de.encode(mut tmp)?
+                w.write_uvarint(0u32)
+                w.write_uvarint(tmp.len().to_u32())
+                w.write_raw(tmp.as_bytes())
+            },
+            .None => {},
+        }
+        match p.current_leader {
+            .Some(cl) => {
+                let tmp: Writer = Writer.new()
+                cl.encode(mut tmp)?
+                w.write_uvarint(1u32)
+                w.write_uvarint(tmp.len().to_u32())
+                w.write_raw(tmp.as_bytes())
+            },
+            .None => {},
+        }
+        match p.snapshot_id {
+            .Some(si) => {
+                let tmp: Writer = Writer.new()
+                si.encode(mut tmp)?
+                w.write_uvarint(2u32)
+                w.write_uvarint(tmp.len().to_u32())
+                w.write_raw(tmp.as_bytes())
+            },
+            .None => {},
+        }
+        write_unknown_tagged_from(mut w, p.tagged_fields, 3u32)?
+    }
+}
+
+/// Per-topic response in `FetchResponse`.
+@derive(Eq, Show)
+pub struct FetchableTopicResponse {
+    pub topic: str
+    pub partitions: Vec<FetchPartitionData>
+    pub tagged_fields: Vec<TaggedField>
+}
+
+priv fn FetchableTopicResponse.decode(mut r: Reader, version: i16) -> FetchableTopicResponse fails { KafkaError } {
+    let flexible: bool = version >= 12i16
+    let topic: str = r.read_flex_string(flexible)?
+    let n_parts: u32 = r.read_flex_array_len(flexible)?
+    let partitions: Vec<FetchPartitionData> = Vec.with_capacity<FetchPartitionData>(n_parts.to_u64())
+    let i: u32 = 0u32
+    while i < n_parts {
+        partitions.push(FetchPartitionData.decode(mut r, version)?)
+        i += 1u32
+    }
+    let tagged_fields: Vec<TaggedField> = if flexible {
+        r.read_tagged_fields()?
+    } else {
+        []
+    }
+    FetchableTopicResponse { topic, partitions, tagged_fields }
+}
+
+priv fn FetchableTopicResponse.encode(t: FetchableTopicResponse, mut w: Writer, version: i16) fails { KafkaError } {
+    let flexible: bool = version >= 12i16
+    w.write_flex_string(t.topic, flexible)?
+    w.write_flex_array_len(t.partitions.len(), flexible)?
+    let i: u64 = 0u64
+    while i < t.partitions.len() {
+        t.partitions[i].encode(mut w, version)?
+        i += 1u64
+    }
+    if flexible {
+        w.write_tagged_fields(t.tagged_fields)?
+    }
+}
+
+/// `FetchResponse` (API key 1, supported versions v4–v12).
+@derive(Eq, Show)
+pub struct FetchResponse {
+    pub throttle_time_ms: i32
+    /// Supported in v7+.
+    pub error_code: i16
+    /// Supported in v7+.
+    pub session_id: i32
+    pub responses: Vec<FetchableTopicResponse>
+    pub tagged_fields: Vec<TaggedField>
+}
+
+/// Construct a default `FetchResponse`.
+pub fn FetchResponse.default() -> FetchResponse {
+    FetchResponse {
+        throttle_time_ms: 0i32,
+        error_code: 0i16,
+        session_id: 0i32,
+        responses: [],
+        tagged_fields: [],
+    }
+}
+
+/// ResponseHeader version for `FetchResponse` (`1` for v12+, `0` for v4–v11).
+pub fn FetchResponse.header_version(version: i16) -> i16 {
+    if version >= 12i16 { 1i16 } else { 0i16 }
+}
+
+/// Decode `FetchResponse` for `version` (`4..=12`).
+pub fn FetchResponse.decode(mut r: Reader, version: i16) -> FetchResponse fails { KafkaError } {
+    if version < 4i16 || version > 12i16 {
+        fail .UnsupportedVersion { api_key: 1i16, version }
+    }
+    let flexible: bool = version >= 12i16
+    let throttle_time_ms: i32 = r.read_i32()?
+    let error_code: i16 = if version >= 7i16 { r.read_i16()? } else { 0i16 }
+    let session_id: i32 = if version >= 7i16 { r.read_i32()? } else { 0i32 }
+    let n_resp: u32 = r.read_flex_array_len(flexible)?
+    let responses: Vec<FetchableTopicResponse> = Vec.with_capacity<FetchableTopicResponse>(n_resp.to_u64())
+    let i: u32 = 0u32
+    while i < n_resp {
+        responses.push(FetchableTopicResponse.decode(mut r, version)?)
+        i += 1u32
+    }
+    let tagged_fields: Vec<TaggedField> = if flexible {
+        r.read_tagged_fields()?
+    } else {
+        []
+    }
+    FetchResponse {
+        throttle_time_ms,
+        error_code,
+        session_id,
+        responses,
+        tagged_fields,
+    }
+}
+
+/// Encode `FetchResponse` for `version` (`4..=12`).
+pub fn FetchResponse.encode(resp: FetchResponse, mut w: Writer, version: i16) fails { KafkaError } {
+    if version < 4i16 || version > 12i16 {
+        fail .UnsupportedVersion { api_key: 1i16, version }
+    }
+    let flexible: bool = version >= 12i16
+    w.write_i32(resp.throttle_time_ms)
+    if version >= 7i16 {
+        w.write_i16(resp.error_code)
+        w.write_i32(resp.session_id)
+    } else if resp.session_id != 0i32 {
+        fail .InvalidFieldForVersion { api_key: 1i16, version }
+    }
+    w.write_flex_array_len(resp.responses.len(), flexible)?
+    let i: u64 = 0u64
+    while i < resp.responses.len() {
+        resp.responses[i].encode(mut w, version)?
+        i += 1u64
+    }
+    if flexible {
+        w.write_tagged_fields(resp.tagged_fields)?
+    }
+}

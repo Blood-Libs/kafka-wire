@@ -1,0 +1,911 @@
+/// Core Apache Kafka broker-discovery messages:
+/// - `ApiVersionsRequest` / `ApiVersionsResponse` (API key 18, v0–v3, flexible >= v3)
+/// - `MetadataRequest` / `MetadataResponse` (API key 3, v0–v12, flexible >= v9)
+///
+/// Wire layouts verified byte-for-byte against Apache Kafka protocol specs and
+/// `kafka-protocol-rs 0.19.0`.
+namespace kafka_wire
+
+// ---------------------------------------------------------------------------
+// Internal helpers shared across message modules
+// ---------------------------------------------------------------------------
+
+/// Read a classic or compact array of `i32` values.
+priv fn read_i32_array(mut r: Reader, flexible: bool) -> Vec<i32> fails { KafkaError } {
+    let count: u32 = r.read_flex_array_len(flexible)?
+    let out: Vec<i32> = Vec.with_capacity<i32>(count.to_u64())
+    let i: u32 = 0u32
+    while i < count {
+        out.push(r.read_i32()?)
+        i += 1u32
+    }
+    out
+}
+
+/// Write a classic or compact array of `i32` values.
+priv fn write_i32_array(mut w: Writer, items: [i32], flexible: bool) fails { KafkaError } {
+    w.write_flex_array_len(items.len(), flexible)?
+    let i: u64 = 0u64
+    while i < items.len() {
+        w.write_i32(items[i])
+        i += 1u64
+    }
+}
+
+/// Write unknown tagged fields whose tag is `>= min_tag`, enforcing strictly ascending order.
+priv fn write_unknown_tagged_from(
+    mut w: Writer,
+    fields: [TaggedField],
+    min_tag: u32,
+) fails { KafkaError } {
+    let prev_tag: u32 = 0u32
+    let had_prev: bool = false
+    let i: u64 = 0u64
+    while i < fields.len() {
+        let tag: u32 = fields[i].tag
+        if tag < min_tag {
+            fail .InvalidTaggedFieldOrder { prev_tag: min_tag, tag }
+        }
+        if had_prev && tag <= prev_tag {
+            fail .InvalidTaggedFieldOrder { prev_tag, tag }
+        }
+        prev_tag = tag
+        had_prev = true
+        let dlen: u64 = fields[i].data.len()
+        if dlen > 0xFFFF_FFFFu64 {
+            fail .LengthOverflow { len: dlen }
+        }
+        w.write_uvarint(tag)
+        w.write_uvarint(dlen.to_u32())
+        w.write_raw(fields[i].data)
+        i += 1u64
+    }
+}
+
+/// Copy a slice into an owned `Vec<u8>`.
+priv fn copy_slice_vec(s: [u8]) -> Vec<u8> {
+    if s.is_empty() {
+        return []
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len())
+    out.push_bytes(s)
+    out
+}
+
+// ===========================================================================
+// 1. ApiVersions (API Key 18, v0–v3; flexible >= 3)
+// ===========================================================================
+
+/// `ApiVersionsRequest` (API key 18, supported versions v0–v3).
+@derive(Eq, Show)
+pub struct ApiVersionsRequest {
+    /// Supported in v3+.
+    pub client_software_name: str
+    /// Supported in v3+.
+    pub client_software_version: str
+    /// KIP-482 tagged fields (v3+).
+    pub tagged_fields: Vec<TaggedField>
+}
+
+/// Construct a default `ApiVersionsRequest`.
+pub fn ApiVersionsRequest.default() -> ApiVersionsRequest {
+    ApiVersionsRequest {
+        client_software_name: "",
+        client_software_version: "",
+        tagged_fields: [],
+    }
+}
+
+/// Header version required for `ApiVersionsRequest` at `version`.
+pub fn ApiVersionsRequest.header_version(version: i16) -> i16 {
+    if version >= 3i16 { 2i16 } else { 1i16 }
+}
+
+/// Decode `ApiVersionsRequest` for `version` (`0..=3`).
+pub fn ApiVersionsRequest.decode(mut r: Reader, version: i16) -> ApiVersionsRequest fails { KafkaError } {
+    if version < 0i16 || version > 3i16 {
+        fail .UnsupportedVersion { api_key: 18i16, version }
+    }
+    let client_software_name: str = if version >= 3i16 {
+        r.read_compact_string()?
+    } else {
+        ""
+    }
+    let client_software_version: str = if version >= 3i16 {
+        r.read_compact_string()?
+    } else {
+        ""
+    }
+    let tagged_fields: Vec<TaggedField> = if version >= 3i16 {
+        r.read_tagged_fields()?
+    } else {
+        []
+    }
+    ApiVersionsRequest {
+        client_software_name,
+        client_software_version,
+        tagged_fields,
+    }
+}
+
+/// Encode `ApiVersionsRequest` for `version` (`0..=3`).
+pub fn ApiVersionsRequest.encode(req: ApiVersionsRequest, mut w: Writer, version: i16) fails { KafkaError } {
+    if version < 0i16 || version > 3i16 {
+        fail .UnsupportedVersion { api_key: 18i16, version }
+    }
+    if version >= 3i16 {
+        w.write_compact_string(req.client_software_name)?
+        w.write_compact_string(req.client_software_version)?
+        w.write_tagged_fields(req.tagged_fields)?
+    }
+}
+
+/// Single API key version range advertised in `ApiVersionsResponse`.
+@derive(Eq, Show)
+pub struct ApiVersion {
+    pub api_key: i16
+    pub min_version: i16
+    pub max_version: i16
+    pub tagged_fields: Vec<TaggedField>
+}
+
+/// Construct an `ApiVersion` entry with no tagged fields.
+pub fn ApiVersion.new(api_key: i16, min_version: i16, max_version: i16) -> ApiVersion {
+    ApiVersion {
+        api_key,
+        min_version,
+        max_version,
+        tagged_fields: [],
+    }
+}
+
+priv fn ApiVersion.decode(mut r: Reader, version: i16) -> ApiVersion fails { KafkaError } {
+    let api_key: i16 = r.read_i16()?
+    let min_version: i16 = r.read_i16()?
+    let max_version: i16 = r.read_i16()?
+    let tagged_fields: Vec<TaggedField> = if version >= 3i16 {
+        r.read_tagged_fields()?
+    } else {
+        []
+    }
+    ApiVersion { api_key, min_version, max_version, tagged_fields }
+}
+
+priv fn ApiVersion.encode(v: ApiVersion, mut w: Writer, version: i16) fails { KafkaError } {
+    w.write_i16(v.api_key)
+    w.write_i16(v.min_version)
+    w.write_i16(v.max_version)
+    if version >= 3i16 {
+        w.write_tagged_fields(v.tagged_fields)?
+    }
+}
+
+/// Supported feature range carried in `ApiVersionsResponse` v3+ tagged field 0.
+@derive(Eq, Show)
+pub struct SupportedFeatureKey {
+    pub name: str
+    pub min_version: i16
+    pub max_version: i16
+    pub tagged_fields: Vec<TaggedField>
+}
+
+priv fn SupportedFeatureKey.decode(mut r: Reader) -> SupportedFeatureKey fails { KafkaError } {
+    let name: str = r.read_compact_string()?
+    let min_version: i16 = r.read_i16()?
+    let max_version: i16 = r.read_i16()?
+    let tagged_fields: Vec<TaggedField> = r.read_tagged_fields()?
+    SupportedFeatureKey { name, min_version, max_version, tagged_fields }
+}
+
+priv fn SupportedFeatureKey.encode(f: SupportedFeatureKey, mut w: Writer) fails { KafkaError } {
+    w.write_compact_string(f.name)?
+    w.write_i16(f.min_version)
+    w.write_i16(f.max_version)
+    w.write_tagged_fields(f.tagged_fields)?
+}
+
+/// Cluster-wide finalized feature range carried in `ApiVersionsResponse` v3+ tagged field 2.
+@derive(Eq, Show)
+pub struct FinalizedFeatureKey {
+    pub name: str
+    pub max_version_level: i16
+    pub min_version_level: i16
+    pub tagged_fields: Vec<TaggedField>
+}
+
+priv fn FinalizedFeatureKey.decode(mut r: Reader) -> FinalizedFeatureKey fails { KafkaError } {
+    let name: str = r.read_compact_string()?
+    let max_version_level: i16 = r.read_i16()?
+    let min_version_level: i16 = r.read_i16()?
+    let tagged_fields: Vec<TaggedField> = r.read_tagged_fields()?
+    FinalizedFeatureKey { name, max_version_level, min_version_level, tagged_fields }
+}
+
+priv fn FinalizedFeatureKey.encode(f: FinalizedFeatureKey, mut w: Writer) fails { KafkaError } {
+    w.write_compact_string(f.name)?
+    w.write_i16(f.max_version_level)
+    w.write_i16(f.min_version_level)
+    w.write_tagged_fields(f.tagged_fields)?
+}
+
+/// `ApiVersionsResponse` (API key 18, supported versions v0–v3).
+@derive(Eq, Show)
+pub struct ApiVersionsResponse {
+    pub error_code: i16
+    pub api_keys: Vec<ApiVersion>
+    /// Supported in v1+.
+    pub throttle_time_ms: i32
+    /// Tagged field 0 in v3+.
+    pub supported_features: Vec<SupportedFeatureKey>
+    /// Tagged field 1 in v3+ (default `-1`).
+    pub finalized_features_epoch: i64
+    /// Tagged field 2 in v3+.
+    pub finalized_features: Vec<FinalizedFeatureKey>
+    /// Tagged field 3 in v3+.
+    pub zk_migration_ready: bool
+    /// Unknown KIP-482 tagged fields (`tag >= 4`).
+    pub tagged_fields: Vec<TaggedField>
+}
+
+/// Construct a default `ApiVersionsResponse`.
+pub fn ApiVersionsResponse.default() -> ApiVersionsResponse {
+    ApiVersionsResponse {
+        error_code: 0i16,
+        api_keys: [],
+        throttle_time_ms: 0i32,
+        supported_features: [],
+        finalized_features_epoch: -1i64,
+        finalized_features: [],
+        zk_migration_ready: false,
+        tagged_fields: [],
+    }
+}
+
+/// Header version for `ApiVersionsResponse` — ALWAYS `0` per KIP-511.
+pub fn ApiVersionsResponse.header_version(version: i16) -> i16 {
+    let _ = version
+    0i16
+}
+
+/// Decode `ApiVersionsResponse` for `version` (`0..=3`).
+pub fn ApiVersionsResponse.decode(mut r: Reader, version: i16) -> ApiVersionsResponse fails { KafkaError } {
+    if version < 0i16 || version > 3i16 {
+        fail .UnsupportedVersion { api_key: 18i16, version }
+    }
+    let flexible: bool = version >= 3i16
+    let error_code: i16 = r.read_i16()?
+    let n_keys: u32 = r.read_flex_array_len(flexible)?
+    let api_keys: Vec<ApiVersion> = Vec.with_capacity<ApiVersion>(n_keys.to_u64())
+    let i: u32 = 0u32
+    while i < n_keys {
+        api_keys.push(ApiVersion.decode(mut r, version)?)
+        i += 1u32
+    }
+    let throttle_time_ms: i32 = if version >= 1i16 {
+        r.read_i32()?
+    } else {
+        0i32
+    }
+    let supported_features: Vec<SupportedFeatureKey> = []
+    let finalized_features_epoch: i64 = -1i64
+    let finalized_features: Vec<FinalizedFeatureKey> = []
+    let zk_migration_ready: bool = false
+    let tagged_fields: Vec<TaggedField> = []
+    if flexible {
+        let num_tags: u32 = r.read_uvarint()?
+        if num_tags > r.limits().max_tagged_fields {
+            fail .SizeLimit { size: num_tags.to_u64(), limit: r.limits().max_tagged_fields.to_u64() }
+        }
+        let prev_tag: u32 = 0u32
+        let ti: u32 = 0u32
+        while ti < num_tags {
+            let tag: u32 = r.read_uvarint()?
+            if ti > 0u32 && tag <= prev_tag {
+                fail .InvalidTaggedFieldOrder { prev_tag, tag }
+            }
+            prev_tag = tag
+            let sz: u32 = r.read_uvarint()?
+            let slice: [u8] = r.read_slice(sz.to_u64())?
+            match tag {
+                0u32 => {
+                    let sr: Reader = Reader.with_limits(slice, r.limits())
+                    let cnt: u32 = sr.read_compact_array_len()?
+                    let j: u32 = 0u32
+                    while j < cnt {
+                        supported_features.push(SupportedFeatureKey.decode(mut sr)?)
+                        j += 1u32
+                    }
+                    sr.ensure_empty()?
+                },
+                1u32 => {
+                    let sr: Reader = Reader.with_limits(slice, r.limits())
+                    finalized_features_epoch = sr.read_i64()?
+                    sr.ensure_empty()?
+                },
+                2u32 => {
+                    let sr: Reader = Reader.with_limits(slice, r.limits())
+                    let cnt: u32 = sr.read_compact_array_len()?
+                    let j: u32 = 0u32
+                    while j < cnt {
+                        finalized_features.push(FinalizedFeatureKey.decode(mut sr)?)
+                        j += 1u32
+                    }
+                    sr.ensure_empty()?
+                },
+                3u32 => {
+                    let sr: Reader = Reader.with_limits(slice, r.limits())
+                    zk_migration_ready = sr.read_bool()?
+                    sr.ensure_empty()?
+                },
+                _ => {
+                    tagged_fields.push(TaggedField { tag, data: copy_slice_vec(slice) })
+                },
+            }
+            ti += 1u32
+        }
+    }
+    ApiVersionsResponse {
+        error_code,
+        api_keys,
+        throttle_time_ms,
+        supported_features,
+        finalized_features_epoch,
+        finalized_features,
+        zk_migration_ready,
+        tagged_fields,
+    }
+}
+
+/// Encode `ApiVersionsResponse` for `version` (`0..=3`).
+pub fn ApiVersionsResponse.encode(resp: ApiVersionsResponse, mut w: Writer, version: i16) fails { KafkaError } {
+    if version < 0i16 || version > 3i16 {
+        fail .UnsupportedVersion { api_key: 18i16, version }
+    }
+    let flexible: bool = version >= 3i16
+    w.write_i16(resp.error_code)
+    w.write_flex_array_len(resp.api_keys.len(), flexible)?
+    let i: u64 = 0u64
+    while i < resp.api_keys.len() {
+        resp.api_keys[i].encode(mut w, version)?
+        i += 1u64
+    }
+    if version >= 1i16 {
+        w.write_i32(resp.throttle_time_ms)
+    }
+    if flexible {
+        let num_tags: u64 = resp.tagged_fields.len()
+        if !resp.supported_features.is_empty() {
+            num_tags += 1u64
+        }
+        if resp.finalized_features_epoch != -1i64 {
+            num_tags += 1u64
+        }
+        if !resp.finalized_features.is_empty() {
+            num_tags += 1u64
+        }
+        if resp.zk_migration_ready {
+            num_tags += 1u64
+        }
+        w.write_uvarint(num_tags.to_u32())
+        if !resp.supported_features.is_empty() {
+            let tmp: Writer = Writer.new()
+            tmp.write_compact_array_len(resp.supported_features.len())?
+            let j: u64 = 0u64
+            while j < resp.supported_features.len() {
+                resp.supported_features[j].encode(mut tmp)?
+                j += 1u64
+            }
+            w.write_uvarint(0u32)
+            w.write_uvarint(tmp.len().to_u32())
+            w.write_raw(tmp.as_bytes())
+        }
+        if resp.finalized_features_epoch != -1i64 {
+            w.write_uvarint(1u32)
+            w.write_uvarint(8u32)
+            w.write_i64(resp.finalized_features_epoch)
+        }
+        if !resp.finalized_features.is_empty() {
+            let tmp: Writer = Writer.new()
+            tmp.write_compact_array_len(resp.finalized_features.len())?
+            let j: u64 = 0u64
+            while j < resp.finalized_features.len() {
+                resp.finalized_features[j].encode(mut tmp)?
+                j += 1u64
+            }
+            w.write_uvarint(2u32)
+            w.write_uvarint(tmp.len().to_u32())
+            w.write_raw(tmp.as_bytes())
+        }
+        if resp.zk_migration_ready {
+            w.write_uvarint(3u32)
+            w.write_uvarint(1u32)
+            w.write_bool(true)
+        }
+        write_unknown_tagged_from(mut w, resp.tagged_fields, 4u32)?
+    }
+}
+
+// ===========================================================================
+// 2. Metadata (API Key 3, v0–v12; flexible >= 9)
+// ===========================================================================
+
+/// Topic selector inside `MetadataRequest`.
+@derive(Eq, Show)
+pub struct MetadataRequestTopic {
+    /// Topic UUID (v10–v12).
+    pub topic_id: Uuid
+    /// Topic name (nullable in v10–v12 when querying by `topic_id`).
+    pub name: Option<str>
+    /// Tagged fields (v9+).
+    pub tagged_fields: Vec<TaggedField>
+}
+
+/// Construct a `MetadataRequestTopic` by name.
+pub fn MetadataRequestTopic.by_name(move name: str) -> MetadataRequestTopic {
+    MetadataRequestTopic {
+        topic_id: Uuid.nil(),
+        name: .Some(name),
+        tagged_fields: [],
+    }
+}
+
+priv fn MetadataRequestTopic.decode(mut r: Reader, version: i16) -> MetadataRequestTopic fails { KafkaError } {
+    let flexible: bool = version >= 9i16
+    let topic_id: Uuid = if version >= 10i16 {
+        r.read_uuid()?
+    } else {
+        Uuid.nil()
+    }
+    let name: Option<str> = r.read_flex_nullable_string(flexible)?
+    let tagged_fields: Vec<TaggedField> = if flexible {
+        r.read_tagged_fields()?
+    } else {
+        []
+    }
+    MetadataRequestTopic { topic_id, name, tagged_fields }
+}
+
+priv fn MetadataRequestTopic.encode(t: MetadataRequestTopic, mut w: Writer, version: i16) fails { KafkaError } {
+    let flexible: bool = version >= 9i16
+    if version >= 10i16 {
+        w.write_uuid(t.topic_id)
+    }
+    w.write_flex_nullable_string(t.name, flexible)?
+    if flexible {
+        w.write_tagged_fields(t.tagged_fields)?
+    }
+}
+
+/// `MetadataRequest` (API key 3, supported versions v0–v12).
+@derive(Eq, Show)
+pub struct MetadataRequest {
+    /// Topics to query (`None` = all topics).
+    pub topics: Option<Vec<MetadataRequestTopic>>
+    /// Supported in v4–v12 (default `true`).
+    pub allow_auto_topic_creation: bool
+    /// Supported in v8–v10 (default `false`).
+    pub include_cluster_authorized_operations: bool
+    /// Supported in v8–v12 (default `false`).
+    pub include_topic_authorized_operations: bool
+    /// Tagged fields (v9+).
+    pub tagged_fields: Vec<TaggedField>
+}
+
+/// Construct a default `MetadataRequest`.
+pub fn MetadataRequest.default() -> MetadataRequest {
+    MetadataRequest {
+        topics: .None,
+        allow_auto_topic_creation: true,
+        include_cluster_authorized_operations: false,
+        include_topic_authorized_operations: false,
+        tagged_fields: [],
+    }
+}
+
+/// RequestHeader version for `MetadataRequest` (`2` for v9+, `1` for v0–v8).
+pub fn MetadataRequest.header_version(version: i16) -> i16 {
+    if version >= 9i16 { 2i16 } else { 1i16 }
+}
+
+/// Decode `MetadataRequest` for `version` (`0..=12`).
+pub fn MetadataRequest.decode(mut r: Reader, version: i16) -> MetadataRequest fails { KafkaError } {
+    if version < 0i16 || version > 12i16 {
+        fail .UnsupportedVersion { api_key: 3i16, version }
+    }
+    let flexible: bool = version >= 9i16
+    let topics: Option<Vec<MetadataRequestTopic>> = match r.read_flex_nullable_array_len(flexible)? {
+        .None => .None,
+        .Some(cnt) => {
+            let list: Vec<MetadataRequestTopic> = Vec.with_capacity<MetadataRequestTopic>(cnt.to_u64())
+            let i: u32 = 0u32
+            while i < cnt {
+                list.push(MetadataRequestTopic.decode(mut r, version)?)
+                i += 1u32
+            }
+            .Some(list)
+        },
+    }
+    let allow_auto_topic_creation: bool = if version >= 4i16 {
+        r.read_bool()?
+    } else {
+        true
+    }
+    let include_cluster_authorized_operations: bool = if version >= 8i16 && version <= 10i16 {
+        r.read_bool()?
+    } else {
+        false
+    }
+    let include_topic_authorized_operations: bool = if version >= 8i16 {
+        r.read_bool()?
+    } else {
+        false
+    }
+    let tagged_fields: Vec<TaggedField> = if flexible {
+        r.read_tagged_fields()?
+    } else {
+        []
+    }
+    MetadataRequest {
+        topics,
+        allow_auto_topic_creation,
+        include_cluster_authorized_operations,
+        include_topic_authorized_operations,
+        tagged_fields,
+    }
+}
+
+/// Encode `MetadataRequest` for `version` (`0..=12`).
+pub fn MetadataRequest.encode(req: MetadataRequest, mut w: Writer, version: i16) fails { KafkaError } {
+    if version < 0i16 || version > 12i16 {
+        fail .UnsupportedVersion { api_key: 3i16, version }
+    }
+    let flexible: bool = version >= 9i16
+    match req.topics {
+        .None => w.write_flex_nullable_array_len(.None, flexible)?,
+        .Some(list) => {
+            w.write_flex_nullable_array_len(.Some(list.len()), flexible)?
+            let i: u64 = 0u64
+            while i < list.len() {
+                list[i].encode(mut w, version)?
+                i += 1u64
+            }
+        },
+    }
+    if version >= 4i16 {
+        w.write_bool(req.allow_auto_topic_creation)
+    } else if !req.allow_auto_topic_creation {
+        fail .InvalidFieldForVersion { api_key: 3i16, version }
+    }
+    if version >= 8i16 && version <= 10i16 {
+        w.write_bool(req.include_cluster_authorized_operations)
+    } else if req.include_cluster_authorized_operations {
+        fail .InvalidFieldForVersion { api_key: 3i16, version }
+    }
+    if version >= 8i16 {
+        w.write_bool(req.include_topic_authorized_operations)
+    } else if req.include_topic_authorized_operations {
+        fail .InvalidFieldForVersion { api_key: 3i16, version }
+    }
+    if flexible {
+        w.write_tagged_fields(req.tagged_fields)?
+    }
+}
+
+/// Broker descriptor inside `MetadataResponse`.
+@derive(Eq, Show)
+pub struct MetadataResponseBroker {
+    pub node_id: i32
+    pub host: str
+    pub port: i32
+    /// Supported in v1+.
+    pub rack: Option<str>
+    /// Tagged fields (v9+).
+    pub tagged_fields: Vec<TaggedField>
+}
+
+priv fn MetadataResponseBroker.decode(mut r: Reader, version: i16) -> MetadataResponseBroker fails { KafkaError } {
+    let flexible: bool = version >= 9i16
+    let node_id: i32 = r.read_i32()?
+    let host: str = r.read_flex_string(flexible)?
+    let port: i32 = r.read_i32()?
+    let rack: Option<str> = if version >= 1i16 {
+        r.read_flex_nullable_string(flexible)?
+    } else {
+        .None
+    }
+    let tagged_fields: Vec<TaggedField> = if flexible {
+        r.read_tagged_fields()?
+    } else {
+        []
+    }
+    MetadataResponseBroker { node_id, host, port, rack, tagged_fields }
+}
+
+priv fn MetadataResponseBroker.encode(b: MetadataResponseBroker, mut w: Writer, version: i16) fails { KafkaError } {
+    let flexible: bool = version >= 9i16
+    w.write_i32(b.node_id)
+    w.write_flex_string(b.host, flexible)?
+    w.write_i32(b.port)
+    if version >= 1i16 {
+        w.write_flex_nullable_string(b.rack, flexible)?
+    }
+    if flexible {
+        w.write_tagged_fields(b.tagged_fields)?
+    }
+}
+
+/// Partition descriptor inside `MetadataResponseTopic`.
+@derive(Eq, Show)
+pub struct MetadataResponsePartition {
+    pub error_code: i16
+    pub partition_index: i32
+    pub leader_id: i32
+    /// Supported in v7+ (default `-1`).
+    pub leader_epoch: i32
+    pub replica_nodes: Vec<i32>
+    pub isr_nodes: Vec<i32>
+    /// Supported in v5+.
+    pub offline_replicas: Vec<i32>
+    /// Tagged fields (v9+).
+    pub tagged_fields: Vec<TaggedField>
+}
+
+priv fn MetadataResponsePartition.decode(mut r: Reader, version: i16) -> MetadataResponsePartition fails { KafkaError } {
+    let flexible: bool = version >= 9i16
+    let error_code: i16 = r.read_i16()?
+    let partition_index: i32 = r.read_i32()?
+    let leader_id: i32 = r.read_i32()?
+    let leader_epoch: i32 = if version >= 7i16 {
+        r.read_i32()?
+    } else {
+        -1i32
+    }
+    let replica_nodes: Vec<i32> = read_i32_array(mut r, flexible)?
+    let isr_nodes: Vec<i32> = read_i32_array(mut r, flexible)?
+    let offline_replicas: Vec<i32> = if version >= 5i16 {
+        read_i32_array(mut r, flexible)?
+    } else {
+        []
+    }
+    let tagged_fields: Vec<TaggedField> = if flexible {
+        r.read_tagged_fields()?
+    } else {
+        []
+    }
+    MetadataResponsePartition {
+        error_code,
+        partition_index,
+        leader_id,
+        leader_epoch,
+        replica_nodes,
+        isr_nodes,
+        offline_replicas,
+        tagged_fields,
+    }
+}
+
+priv fn MetadataResponsePartition.encode(p: MetadataResponsePartition, mut w: Writer, version: i16) fails { KafkaError } {
+    let flexible: bool = version >= 9i16
+    w.write_i16(p.error_code)
+    w.write_i32(p.partition_index)
+    w.write_i32(p.leader_id)
+    if version >= 7i16 {
+        w.write_i32(p.leader_epoch)
+    }
+    write_i32_array(mut w, p.replica_nodes, flexible)?
+    write_i32_array(mut w, p.isr_nodes, flexible)?
+    if version >= 5i16 {
+        write_i32_array(mut w, p.offline_replicas, flexible)?
+    }
+    if flexible {
+        w.write_tagged_fields(p.tagged_fields)?
+    }
+}
+
+/// Topic descriptor inside `MetadataResponse`.
+@derive(Eq, Show)
+pub struct MetadataResponseTopic {
+    pub error_code: i16
+    pub name: Option<str>
+    /// Supported in v10–v12.
+    pub topic_id: Uuid
+    /// Supported in v1+.
+    pub is_internal: bool
+    pub partitions: Vec<MetadataResponsePartition>
+    /// Supported in v8+ (default `-2147483648`).
+    pub topic_authorized_operations: i32
+    /// Tagged fields (v9+).
+    pub tagged_fields: Vec<TaggedField>
+}
+
+priv fn MetadataResponseTopic.decode(mut r: Reader, version: i16) -> MetadataResponseTopic fails { KafkaError } {
+    let flexible: bool = version >= 9i16
+    let error_code: i16 = r.read_i16()?
+    let name: Option<str> = r.read_flex_nullable_string(flexible)?
+    let topic_id: Uuid = if version >= 10i16 {
+        r.read_uuid()?
+    } else {
+        Uuid.nil()
+    }
+    let is_internal: bool = if version >= 1i16 {
+        r.read_bool()?
+    } else {
+        false
+    }
+    let n_parts: u32 = r.read_flex_array_len(flexible)?
+    let partitions: Vec<MetadataResponsePartition> = Vec.with_capacity<MetadataResponsePartition>(n_parts.to_u64())
+    let i: u32 = 0u32
+    while i < n_parts {
+        partitions.push(MetadataResponsePartition.decode(mut r, version)?)
+        i += 1u32
+    }
+    let topic_authorized_operations: i32 = if version >= 8i16 {
+        r.read_i32()?
+    } else {
+        -2_147_483_648i32
+    }
+    let tagged_fields: Vec<TaggedField> = if flexible {
+        r.read_tagged_fields()?
+    } else {
+        []
+    }
+    MetadataResponseTopic {
+        error_code,
+        name,
+        topic_id,
+        is_internal,
+        partitions,
+        topic_authorized_operations,
+        tagged_fields,
+    }
+}
+
+priv fn MetadataResponseTopic.encode(t: MetadataResponseTopic, mut w: Writer, version: i16) fails { KafkaError } {
+    let flexible: bool = version >= 9i16
+    w.write_i16(t.error_code)
+    w.write_flex_nullable_string(t.name, flexible)?
+    if version >= 10i16 {
+        w.write_uuid(t.topic_id)
+    }
+    if version >= 1i16 {
+        w.write_bool(t.is_internal)
+    }
+    w.write_flex_array_len(t.partitions.len(), flexible)?
+    let i: u64 = 0u64
+    while i < t.partitions.len() {
+        t.partitions[i].encode(mut w, version)?
+        i += 1u64
+    }
+    if version >= 8i16 {
+        w.write_i32(t.topic_authorized_operations)
+    }
+    if flexible {
+        w.write_tagged_fields(t.tagged_fields)?
+    }
+}
+
+/// `MetadataResponse` (API key 3, supported versions v0–v12).
+@derive(Eq, Show)
+pub struct MetadataResponse {
+    /// Supported in v3+.
+    pub throttle_time_ms: i32
+    pub brokers: Vec<MetadataResponseBroker>
+    /// Supported in v2+.
+    pub cluster_id: Option<str>
+    /// Supported in v1+ (default `-1`).
+    pub controller_id: i32
+    pub topics: Vec<MetadataResponseTopic>
+    /// Supported in v8–v10 (default `-2147483648`).
+    pub cluster_authorized_operations: i32
+    /// Tagged fields (v9+).
+    pub tagged_fields: Vec<TaggedField>
+}
+
+/// Construct a default `MetadataResponse`.
+pub fn MetadataResponse.default() -> MetadataResponse {
+    MetadataResponse {
+        throttle_time_ms: 0i32,
+        brokers: [],
+        cluster_id: .None,
+        controller_id: -1i32,
+        topics: [],
+        cluster_authorized_operations: -2_147_483_648i32,
+        tagged_fields: [],
+    }
+}
+
+/// ResponseHeader version for `MetadataResponse` (`1` for v9+, `0` for v0–v8).
+pub fn MetadataResponse.header_version(version: i16) -> i16 {
+    if version >= 9i16 { 1i16 } else { 0i16 }
+}
+
+/// Decode `MetadataResponse` for `version` (`0..=12`).
+pub fn MetadataResponse.decode(mut r: Reader, version: i16) -> MetadataResponse fails { KafkaError } {
+    if version < 0i16 || version > 12i16 {
+        fail .UnsupportedVersion { api_key: 3i16, version }
+    }
+    let flexible: bool = version >= 9i16
+    let throttle_time_ms: i32 = if version >= 3i16 {
+        r.read_i32()?
+    } else {
+        0i32
+    }
+    let n_brokers: u32 = r.read_flex_array_len(flexible)?
+    let brokers: Vec<MetadataResponseBroker> = Vec.with_capacity<MetadataResponseBroker>(n_brokers.to_u64())
+    let bi: u32 = 0u32
+    while bi < n_brokers {
+        brokers.push(MetadataResponseBroker.decode(mut r, version)?)
+        bi += 1u32
+    }
+    let cluster_id: Option<str> = if version >= 2i16 {
+        r.read_flex_nullable_string(flexible)?
+    } else {
+        .None
+    }
+    let controller_id: i32 = if version >= 1i16 {
+        r.read_i32()?
+    } else {
+        -1i32
+    }
+    let n_topics: u32 = r.read_flex_array_len(flexible)?
+    let topics: Vec<MetadataResponseTopic> = Vec.with_capacity<MetadataResponseTopic>(n_topics.to_u64())
+    let ti: u32 = 0u32
+    while ti < n_topics {
+        topics.push(MetadataResponseTopic.decode(mut r, version)?)
+        ti += 1u32
+    }
+    let cluster_authorized_operations: i32 = if version >= 8i16 && version <= 10i16 {
+        r.read_i32()?
+    } else {
+        -2_147_483_648i32
+    }
+    let tagged_fields: Vec<TaggedField> = if flexible {
+        r.read_tagged_fields()?
+    } else {
+        []
+    }
+    MetadataResponse {
+        throttle_time_ms,
+        brokers,
+        cluster_id,
+        controller_id,
+        topics,
+        cluster_authorized_operations,
+        tagged_fields,
+    }
+}
+
+/// Encode `MetadataResponse` for `version` (`0..=12`).
+pub fn MetadataResponse.encode(resp: MetadataResponse, mut w: Writer, version: i16) fails { KafkaError } {
+    if version < 0i16 || version > 12i16 {
+        fail .UnsupportedVersion { api_key: 3i16, version }
+    }
+    let flexible: bool = version >= 9i16
+    if version >= 3i16 {
+        w.write_i32(resp.throttle_time_ms)
+    }
+    w.write_flex_array_len(resp.brokers.len(), flexible)?
+    let bi: u64 = 0u64
+    while bi < resp.brokers.len() {
+        resp.brokers[bi].encode(mut w, version)?
+        bi += 1u64
+    }
+    if version >= 2i16 {
+        w.write_flex_nullable_string(resp.cluster_id, flexible)?
+    }
+    if version >= 1i16 {
+        w.write_i32(resp.controller_id)
+    }
+    w.write_flex_array_len(resp.topics.len(), flexible)?
+    let ti: u64 = 0u64
+    while ti < resp.topics.len() {
+        resp.topics[ti].encode(mut w, version)?
+        ti += 1u64
+    }
+    if version >= 8i16 && version <= 10i16 {
+        w.write_i32(resp.cluster_authorized_operations)
+    }
+    if flexible {
+        w.write_tagged_fields(resp.tagged_fields)?
+    }
+}

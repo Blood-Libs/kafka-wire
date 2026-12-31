@@ -1,0 +1,611 @@
+/// Apache Kafka `ApiKey` registry and Request/Response Headers (v0–v2, classic & KIP-482 flexible).
+///
+/// Includes zero-allocation `@derive(Copy)` header views (`RequestHeaderView`, `ResponseHeaderView`)
+/// alongside owned `RequestHeader` and `ResponseHeader` codecs.
+///
+/// Note on Kafka protocol quirks (verified against `kafka-protocol-rs 0.19.0` and KIP-482 / KIP-511):
+/// - `RequestHeader v2` keeps `client_id` as a classic `INT16` `NULLABLE_STRING` (not compact) so
+///   older brokers can decode the header before knowing the API version, followed by tagged fields.
+/// - `ApiVersionsResponse` ALWAYS uses `ResponseHeader v0` (no header tagged fields even in v3+)
+///   so clients can decode `UNSUPPORTED_VERSION` fallback responses unambiguously.
+namespace kafka_wire
+
+// ---------------------------------------------------------------------------
+// ApiKey Registry
+// ---------------------------------------------------------------------------
+
+/// Standard Apache Kafka RPC API keys.
+@derive(Copy, Eq, Show)
+pub enum ApiKey {
+    Produce
+    Fetch
+    ListOffsets
+    Metadata
+    OffsetCommit
+    OffsetFetch
+    FindCoordinator
+    JoinGroup
+    Heartbeat
+    LeaveGroup
+    SyncGroup
+    DescribeGroups
+    ListGroups
+    SaslHandshake
+    ApiVersions
+    CreateTopics
+    DeleteTopics
+    DeleteRecords
+    InitProducerId
+    OffsetForLeaderEpoch
+    AddPartitionsToTxn
+    AddOffsetsToTxn
+    EndTxn
+    WriteTxnMarkers
+    TxnOffsetCommit
+    DescribeAcls
+    CreateAcls
+    DeleteAcls
+    DescribeConfigs
+    AlterConfigs
+    AlterReplicaLogDirs
+    DescribeLogDirs
+    SaslAuthenticate
+    CreatePartitions
+    CreateDelegationToken
+    RenewDelegationToken
+    ExpireDelegationToken
+    DescribeDelegationToken
+    DeleteGroups
+    ElectLeaders
+    IncrementalAlterConfigs
+    AlterPartitionReassignments
+    ListPartitionReassignments
+    OffsetDelete
+    DescribeClientQuotas
+    AlterClientQuotas
+    DescribeUserScramCredentials
+    AlterUserScramCredentials
+    Vote
+    BeginQuorumEpoch
+    EndQuorumEpoch
+    DescribeQuorum
+    AlterPartition
+    UpdateFeatures
+    Envelope
+    FetchSnapshot
+    DescribeCluster
+    DescribeProducers
+    BrokerRegistration
+    BrokerHeartbeat
+    UnregisterBroker
+    DescribeTransactions
+    ListTransactions
+    AllocateProducerIds
+    ConsumerGroupHeartbeat
+    ConsumerGroupDescribe
+    ControllerRegistration
+    GetTelemetrySubscriptions
+    PushTelemetry
+    AssignReplicasToDirs
+    ListConfigResources
+    DescribeTopicPartitions
+    ShareGroupHeartbeat
+    ShareGroupDescribe
+    ShareFetch
+    ShareAcknowledge
+    AddRaftVoter
+    RemoveRaftVoter
+    UpdateRaftVoter
+    InitializeShareGroupState
+    ReadShareGroupState
+    WriteShareGroupState
+    DeleteShareGroupState
+    ReadShareGroupStateSummary
+    StreamsGroupHeartbeat
+    StreamsGroupDescribe
+    DescribeShareGroupOffsets
+    AlterShareGroupOffsets
+    DeleteShareGroupOffsets
+    StreamsGroupTopologyDescriptionUpdate
+    UnregisterController
+}
+
+/// Decode a wire `i16` into an `ApiKey`.
+pub fn ApiKey.from_i16(raw: i16) -> ApiKey fails { KafkaError } {
+    match raw {
+        0i16 => .Produce,
+        1i16 => .Fetch,
+        2i16 => .ListOffsets,
+        3i16 => .Metadata,
+        8i16 => .OffsetCommit,
+        9i16 => .OffsetFetch,
+        10i16 => .FindCoordinator,
+        11i16 => .JoinGroup,
+        12i16 => .Heartbeat,
+        13i16 => .LeaveGroup,
+        14i16 => .SyncGroup,
+        15i16 => .DescribeGroups,
+        16i16 => .ListGroups,
+        17i16 => .SaslHandshake,
+        18i16 => .ApiVersions,
+        19i16 => .CreateTopics,
+        20i16 => .DeleteTopics,
+        21i16 => .DeleteRecords,
+        22i16 => .InitProducerId,
+        23i16 => .OffsetForLeaderEpoch,
+        24i16 => .AddPartitionsToTxn,
+        25i16 => .AddOffsetsToTxn,
+        26i16 => .EndTxn,
+        27i16 => .WriteTxnMarkers,
+        28i16 => .TxnOffsetCommit,
+        29i16 => .DescribeAcls,
+        30i16 => .CreateAcls,
+        31i16 => .DeleteAcls,
+        32i16 => .DescribeConfigs,
+        33i16 => .AlterConfigs,
+        34i16 => .AlterReplicaLogDirs,
+        35i16 => .DescribeLogDirs,
+        36i16 => .SaslAuthenticate,
+        37i16 => .CreatePartitions,
+        38i16 => .CreateDelegationToken,
+        39i16 => .RenewDelegationToken,
+        40i16 => .ExpireDelegationToken,
+        41i16 => .DescribeDelegationToken,
+        42i16 => .DeleteGroups,
+        43i16 => .ElectLeaders,
+        44i16 => .IncrementalAlterConfigs,
+        45i16 => .AlterPartitionReassignments,
+        46i16 => .ListPartitionReassignments,
+        47i16 => .OffsetDelete,
+        48i16 => .DescribeClientQuotas,
+        49i16 => .AlterClientQuotas,
+        50i16 => .DescribeUserScramCredentials,
+        51i16 => .AlterUserScramCredentials,
+        52i16 => .Vote,
+        53i16 => .BeginQuorumEpoch,
+        54i16 => .EndQuorumEpoch,
+        55i16 => .DescribeQuorum,
+        56i16 => .AlterPartition,
+        57i16 => .UpdateFeatures,
+        58i16 => .Envelope,
+        59i16 => .FetchSnapshot,
+        60i16 => .DescribeCluster,
+        61i16 => .DescribeProducers,
+        62i16 => .BrokerRegistration,
+        63i16 => .BrokerHeartbeat,
+        64i16 => .UnregisterBroker,
+        65i16 => .DescribeTransactions,
+        66i16 => .ListTransactions,
+        67i16 => .AllocateProducerIds,
+        68i16 => .ConsumerGroupHeartbeat,
+        69i16 => .ConsumerGroupDescribe,
+        70i16 => .ControllerRegistration,
+        71i16 => .GetTelemetrySubscriptions,
+        72i16 => .PushTelemetry,
+        73i16 => .AssignReplicasToDirs,
+        74i16 => .ListConfigResources,
+        75i16 => .DescribeTopicPartitions,
+        76i16 => .ShareGroupHeartbeat,
+        77i16 => .ShareGroupDescribe,
+        78i16 => .ShareFetch,
+        79i16 => .ShareAcknowledge,
+        80i16 => .AddRaftVoter,
+        81i16 => .RemoveRaftVoter,
+        82i16 => .UpdateRaftVoter,
+        83i16 => .InitializeShareGroupState,
+        84i16 => .ReadShareGroupState,
+        85i16 => .WriteShareGroupState,
+        86i16 => .DeleteShareGroupState,
+        87i16 => .ReadShareGroupStateSummary,
+        88i16 => .StreamsGroupHeartbeat,
+        89i16 => .StreamsGroupDescribe,
+        90i16 => .DescribeShareGroupOffsets,
+        91i16 => .AlterShareGroupOffsets,
+        92i16 => .DeleteShareGroupOffsets,
+        93i16 => .StreamsGroupTopologyDescriptionUpdate,
+        94i16 => .UnregisterController,
+        _ => fail .UnknownApiKey { raw },
+    }
+}
+
+/// Convert an `ApiKey` to its wire `i16` code.
+pub fn ApiKey.to_i16(k: ApiKey) -> i16 {
+    match k {
+        .Produce => 0i16,
+        .Fetch => 1i16,
+        .ListOffsets => 2i16,
+        .Metadata => 3i16,
+        .OffsetCommit => 8i16,
+        .OffsetFetch => 9i16,
+        .FindCoordinator => 10i16,
+        .JoinGroup => 11i16,
+        .Heartbeat => 12i16,
+        .LeaveGroup => 13i16,
+        .SyncGroup => 14i16,
+        .DescribeGroups => 15i16,
+        .ListGroups => 16i16,
+        .SaslHandshake => 17i16,
+        .ApiVersions => 18i16,
+        .CreateTopics => 19i16,
+        .DeleteTopics => 20i16,
+        .DeleteRecords => 21i16,
+        .InitProducerId => 22i16,
+        .OffsetForLeaderEpoch => 23i16,
+        .AddPartitionsToTxn => 24i16,
+        .AddOffsetsToTxn => 25i16,
+        .EndTxn => 26i16,
+        .WriteTxnMarkers => 27i16,
+        .TxnOffsetCommit => 28i16,
+        .DescribeAcls => 29i16,
+        .CreateAcls => 30i16,
+        .DeleteAcls => 31i16,
+        .DescribeConfigs => 32i16,
+        .AlterConfigs => 33i16,
+        .AlterReplicaLogDirs => 34i16,
+        .DescribeLogDirs => 35i16,
+        .SaslAuthenticate => 36i16,
+        .CreatePartitions => 37i16,
+        .CreateDelegationToken => 38i16,
+        .RenewDelegationToken => 39i16,
+        .ExpireDelegationToken => 40i16,
+        .DescribeDelegationToken => 41i16,
+        .DeleteGroups => 42i16,
+        .ElectLeaders => 43i16,
+        .IncrementalAlterConfigs => 44i16,
+        .AlterPartitionReassignments => 45i16,
+        .ListPartitionReassignments => 46i16,
+        .OffsetDelete => 47i16,
+        .DescribeClientQuotas => 48i16,
+        .AlterClientQuotas => 49i16,
+        .DescribeUserScramCredentials => 50i16,
+        .AlterUserScramCredentials => 51i16,
+        .Vote => 52i16,
+        .BeginQuorumEpoch => 53i16,
+        .EndQuorumEpoch => 54i16,
+        .DescribeQuorum => 55i16,
+        .AlterPartition => 56i16,
+        .UpdateFeatures => 57i16,
+        .Envelope => 58i16,
+        .FetchSnapshot => 59i16,
+        .DescribeCluster => 60i16,
+        .DescribeProducers => 61i16,
+        .BrokerRegistration => 62i16,
+        .BrokerHeartbeat => 63i16,
+        .UnregisterBroker => 64i16,
+        .DescribeTransactions => 65i16,
+        .ListTransactions => 66i16,
+        .AllocateProducerIds => 67i16,
+        .ConsumerGroupHeartbeat => 68i16,
+        .ConsumerGroupDescribe => 69i16,
+        .ControllerRegistration => 70i16,
+        .GetTelemetrySubscriptions => 71i16,
+        .PushTelemetry => 72i16,
+        .AssignReplicasToDirs => 73i16,
+        .ListConfigResources => 74i16,
+        .DescribeTopicPartitions => 75i16,
+        .ShareGroupHeartbeat => 76i16,
+        .ShareGroupDescribe => 77i16,
+        .ShareFetch => 78i16,
+        .ShareAcknowledge => 79i16,
+        .AddRaftVoter => 80i16,
+        .RemoveRaftVoter => 81i16,
+        .UpdateRaftVoter => 82i16,
+        .InitializeShareGroupState => 83i16,
+        .ReadShareGroupState => 84i16,
+        .WriteShareGroupState => 85i16,
+        .DeleteShareGroupState => 86i16,
+        .ReadShareGroupStateSummary => 87i16,
+        .StreamsGroupHeartbeat => 88i16,
+        .StreamsGroupDescribe => 89i16,
+        .DescribeShareGroupOffsets => 90i16,
+        .AlterShareGroupOffsets => 91i16,
+        .DeleteShareGroupOffsets => 92i16,
+        .StreamsGroupTopologyDescriptionUpdate => 93i16,
+        .UnregisterController => 94i16,
+    }
+}
+
+/// First API version at which KIP-482 flexible encoding applies for a given `ApiKey`.
+/// Returns `32767` for APIs that have no flexible version.
+pub fn ApiKey.flexible_version(k: ApiKey) -> i16 {
+    match k {
+        .Produce => 9i16,
+        .Fetch => 12i16,
+        .ListOffsets => 6i16,
+        .Metadata => 9i16,
+        .OffsetCommit => 8i16,
+        .OffsetFetch => 6i16,
+        .FindCoordinator => 3i16,
+        .JoinGroup => 6i16,
+        .Heartbeat => 4i16,
+        .LeaveGroup => 4i16,
+        .SyncGroup => 4i16,
+        .DescribeGroups => 5i16,
+        .ListGroups => 3i16,
+        .SaslHandshake => 32_767i16,
+        .ApiVersions => 3i16,
+        .CreateTopics => 5i16,
+        .DeleteTopics => 4i16,
+        .DeleteRecords => 2i16,
+        .InitProducerId => 2i16,
+        .OffsetForLeaderEpoch => 4i16,
+        .AddPartitionsToTxn => 3i16,
+        .AddOffsetsToTxn => 3i16,
+        .EndTxn => 3i16,
+        .WriteTxnMarkers => 1i16,
+        .TxnOffsetCommit => 3i16,
+        .DescribeAcls => 2i16,
+        .CreateAcls => 2i16,
+        .DeleteAcls => 2i16,
+        .DescribeConfigs => 4i16,
+        .AlterConfigs => 2i16,
+        .AlterReplicaLogDirs => 2i16,
+        .DescribeLogDirs => 2i16,
+        .SaslAuthenticate => 2i16,
+        .CreatePartitions => 2i16,
+        .CreateDelegationToken => 2i16,
+        .RenewDelegationToken => 2i16,
+        .ExpireDelegationToken => 2i16,
+        .DescribeDelegationToken => 2i16,
+        .DeleteGroups => 2i16,
+        .ElectLeaders => 2i16,
+        .IncrementalAlterConfigs => 1i16,
+        .AlterPartitionReassignments => 0i16,
+        .ListPartitionReassignments => 0i16,
+        .OffsetDelete => 32_767i16,
+        .DescribeClientQuotas => 1i16,
+        .AlterClientQuotas => 1i16,
+        _ => 0i16,
+    }
+}
+
+/// RequestHeader version (`1` or `2`) required for `(api_key, api_version)`.
+pub fn ApiKey.request_header_version(k: ApiKey, api_version: i16) -> i16 {
+    if api_version >= k.flexible_version() {
+        2i16
+    } else {
+        1i16
+    }
+}
+
+/// ResponseHeader version (`0` or `1`) required for `(api_key, api_version)`.
+///
+/// Per KIP-511, `ApiVersionsResponse` always uses `ResponseHeader v0`.
+pub fn ApiKey.response_header_version(k: ApiKey, api_version: i16) -> i16 {
+    if k is .ApiVersions {
+        return 0i16
+    }
+    if api_version >= k.flexible_version() {
+        1i16
+    } else {
+        0i16
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RequestHeader (v0, v1, v2) — Zero-copy View & Owned
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` view of a decoded Kafka `RequestHeader` (v0–v2).
+@derive(Copy, Eq, Show)
+pub struct RequestHeaderView {
+    pub api_key: i16
+    pub api_version: i16
+    pub correlation_id: i32
+    pub has_client_id: bool
+    pub client_id_span: Span
+    pub tagged_field_count: u32
+}
+
+/// Decode a `RequestHeaderView` (v0, v1, or v2) with zero heap allocations.
+@inline
+pub fn RequestHeaderView.decode(mut r: Reader, header_version: i16) -> RequestHeaderView fails { KafkaError } {
+    if header_version < 0i16 || header_version > 2i16 {
+        fail .UnsupportedHeaderVersion { version: header_version }
+    }
+    let api_key: i16 = r.read_i16()?
+    let api_version: i16 = r.read_i16()?
+    let correlation_id: i32 = r.read_i32()?
+    let has_client_id: bool = false
+    let client_id_span: Span = Span { start: 0u64, len: 0u64 }
+    if header_version >= 1i16 {
+        match r.read_nullable_string_view()? {
+            .Some(s) => {
+                has_client_id = true
+                client_id_span = Span { start: r.pos() - s.len(), len: s.len() }
+            },
+            .None => {},
+        }
+    }
+    let tagged_field_count: u32 = if header_version >= 2i16 {
+        r.skip_tagged_fields()?
+    } else {
+        0u32
+    }
+    RequestHeaderView {
+        api_key,
+        api_version,
+        correlation_id,
+        has_client_id,
+        client_id_span,
+        tagged_field_count,
+    }
+}
+
+/// Peek `(api_key, api_version)`, resolve the wire header version, and decode `RequestHeaderView`
+/// with zero heap allocations.
+@inline
+pub fn RequestHeaderView.decode_auto(mut r: Reader) -> RequestHeaderView fails { KafkaError } {
+    let raw_key: i16 = r.peek_i16_at(0u64)?
+    let api_ver: i16 = r.peek_i16_at(2u64)?
+    let key: ApiKey = ApiKey.from_i16(raw_key)?
+    let hv: i16 = key.request_header_version(api_ver)
+    RequestHeaderView.decode(mut r, hv)?
+}
+
+/// Extract the optional `client_id` slice from the original buffer.
+@inline(always)
+pub fn RequestHeaderView.client_id_bytes(h: RequestHeaderView, src: [u8]) -> Option<[u8]> {
+    if h.has_client_id {
+        .Some(h.client_id_span.slice(src))
+    } else {
+        .None
+    }
+}
+
+/// Owned Kafka `RequestHeader` supporting protocol header versions v0, v1, and v2 (flexible).
+@derive(Eq, Show)
+pub struct RequestHeader {
+    pub api_key: i16
+    pub api_version: i16
+    pub correlation_id: i32
+    pub client_id: Option<str>
+    pub tagged_fields: Vec<TaggedField>
+}
+
+/// Construct a default `RequestHeader`.
+pub fn RequestHeader.new(
+    api_key: i16,
+    api_version: i16,
+    correlation_id: i32,
+    move client_id: Option<str>,
+) -> RequestHeader {
+    RequestHeader {
+        api_key,
+        api_version,
+        correlation_id,
+        client_id,
+        tagged_fields: [],
+    }
+}
+
+/// Decode a `RequestHeader` for an explicit header version (`0`, `1`, or `2`).
+pub fn RequestHeader.decode(mut r: Reader, header_version: i16) -> RequestHeader fails { KafkaError } {
+    if header_version < 0i16 || header_version > 2i16 {
+        fail .UnsupportedHeaderVersion { version: header_version }
+    }
+    let api_key: i16 = r.read_i16()?
+    let api_version: i16 = r.read_i16()?
+    let correlation_id: i32 = r.read_i32()?
+    let client_id: Option<str> = if header_version >= 1i16 {
+        r.read_nullable_string()?
+    } else {
+        .None
+    }
+    let tagged_fields: Vec<TaggedField> = if header_version >= 2i16 {
+        r.read_tagged_fields()?
+    } else {
+        []
+    }
+    RequestHeader {
+        api_key,
+        api_version,
+        correlation_id,
+        client_id,
+        tagged_fields,
+    }
+}
+
+/// Peek `(api_key, api_version)` and decode `RequestHeader` using the API's standard header version.
+pub fn RequestHeader.decode_auto(mut r: Reader) -> RequestHeader fails { KafkaError } {
+    let raw_key: i16 = r.peek_i16_at(0u64)?
+    let api_ver: i16 = r.peek_i16_at(2u64)?
+    let key: ApiKey = ApiKey.from_i16(raw_key)?
+    let hv: i16 = key.request_header_version(api_ver)
+    RequestHeader.decode(mut r, hv)?
+}
+
+/// Encode `RequestHeader` for an explicit header version (`0`, `1`, or `2`).
+pub fn RequestHeader.encode(h: RequestHeader, mut w: Writer, header_version: i16) fails { KafkaError } {
+    if header_version < 0i16 || header_version > 2i16 {
+        fail .UnsupportedHeaderVersion { version: header_version }
+    }
+    w.write_i16(h.api_key)
+    w.write_i16(h.api_version)
+    w.write_i32(h.correlation_id)
+    if header_version >= 1i16 {
+        w.write_nullable_string(h.client_id)?
+    }
+    if header_version >= 2i16 {
+        w.write_tagged_fields(h.tagged_fields)?
+    }
+}
+
+/// Encode `RequestHeader` using the header version derived from `(api_key, api_version)`.
+pub fn RequestHeader.encode_auto(h: RequestHeader, mut w: Writer) fails { KafkaError } {
+    let key: ApiKey = ApiKey.from_i16(h.api_key)?
+    let hv: i16 = key.request_header_version(h.api_version)
+    h.encode(mut w, hv)?
+}
+
+// ---------------------------------------------------------------------------
+// ResponseHeader (v0, v1) — Zero-copy View & Owned
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` view of a decoded Kafka `ResponseHeader` (v0–v1).
+@derive(Copy, Eq, Show)
+pub struct ResponseHeaderView {
+    pub correlation_id: i32
+    pub tagged_field_count: u32
+}
+
+/// Decode a `ResponseHeaderView` (`0` = classic, `1` = flexible) with zero heap allocations.
+@inline
+pub fn ResponseHeaderView.decode(mut r: Reader, header_version: i16) -> ResponseHeaderView fails { KafkaError } {
+    if header_version < 0i16 || header_version > 1i16 {
+        fail .UnsupportedHeaderVersion { version: header_version }
+    }
+    let correlation_id: i32 = r.read_i32()?
+    let tagged_field_count: u32 = if header_version >= 1i16 {
+        r.skip_tagged_fields()?
+    } else {
+        0u32
+    }
+    ResponseHeaderView {
+        correlation_id,
+        tagged_field_count,
+    }
+}
+
+/// Owned Kafka `ResponseHeader` supporting header versions v0 (classic) and v1 (flexible).
+@derive(Eq, Show)
+pub struct ResponseHeader {
+    pub correlation_id: i32
+    pub tagged_fields: Vec<TaggedField>
+}
+
+/// Construct a `ResponseHeader` with no tagged fields.
+pub fn ResponseHeader.new(correlation_id: i32) -> ResponseHeader {
+    ResponseHeader {
+        correlation_id,
+        tagged_fields: [],
+    }
+}
+
+/// Decode a `ResponseHeader` (`0` = classic, `1` = flexible).
+pub fn ResponseHeader.decode(mut r: Reader, header_version: i16) -> ResponseHeader fails { KafkaError } {
+    if header_version < 0i16 || header_version > 1i16 {
+        fail .UnsupportedHeaderVersion { version: header_version }
+    }
+    let correlation_id: i32 = r.read_i32()?
+    let tagged_fields: Vec<TaggedField> = if header_version >= 1i16 {
+        r.read_tagged_fields()?
+    } else {
+        []
+    }
+    ResponseHeader {
+        correlation_id,
+        tagged_fields,
+    }
+}
+
+/// Encode a `ResponseHeader` (`0` = classic, `1` = flexible).
+pub fn ResponseHeader.encode(h: ResponseHeader, mut w: Writer, header_version: i16) fails { KafkaError } {
+    if header_version < 0i16 || header_version > 1i16 {
+        fail .UnsupportedHeaderVersion { version: header_version }
+    }
+    w.write_i32(h.correlation_id)
+    if header_version >= 1i16 {
+        w.write_tagged_fields(h.tagged_fields)?
+    }
+}

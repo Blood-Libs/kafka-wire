@@ -1,0 +1,193 @@
+/// Property-based round-trip (`std.Tape`), truncation fuzzing, and malformed-input
+/// resilience tests for `kafka_wire`.
+namespace kafka_wire
+
+test "tape_varint_and_varlong_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let count: u64 = 1u64 + t.pick(24u64)
+    let vals32: Vec<i32> = Vec.with_capacity<i32>(count)
+    let vals64: Vec<i64> = Vec.with_capacity<i64>(count)
+    let w: Writer = Writer.new()
+    let i: u64 = 0u64
+    while i < count {
+        let raw32: u32 = (t.pick(0x1_0000_0000u64)).to_u32()
+        let v32: i32 = raw32.to_i32()
+        let hi: u64 = t.pick(0x1_0000_0000u64)
+        let lo: u64 = t.pick(0x1_0000_0000u64)
+        let v64: i64 = ((hi << 32u64) | lo).to_i64()
+        vals32.push(v32)
+        vals64.push(v64)
+        w.write_varint(v32)
+        w.write_varlong(v64)
+        i += 1u64
+    }
+    let r: Reader = Reader.new(w.as_bytes())
+    let j: u64 = 0u64
+    while j < count {
+        assert r.read_varint()? == vals32[j]
+        assert r.read_varlong()? == vals64[j]
+        j += 1u64
+    }
+    r.ensure_empty()?
+}
+
+test "tape_record_batch_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n_recs: u64 = 1u64 + t.pick(8u64)
+    let recs: Vec<Record> = Vec.with_capacity<Record>(n_recs)
+    let i: u64 = 0u64
+    while i < n_recs {
+        let klen: u64 = t.pick(12u64)
+        let key: Option<Vec<u8>> = if klen == 0u64 {
+            .None
+        } else {
+            let kb: Vec<u8> = Vec.with_capacity<u8>(klen)
+            let b: u64 = 0u64
+            while b < klen {
+                kb.push(t.pick(256u64).to_u8())
+                b += 1u64
+            }
+            .Some(kb)
+        }
+        let vlen: u64 = t.pick(24u64)
+        let value: Option<Vec<u8>> = if vlen == 0u64 {
+            .None
+        } else {
+            let vb: Vec<u8> = Vec.with_capacity<u8>(vlen)
+            let b: u64 = 0u64
+            while b < vlen {
+                vb.push(t.pick(256u64).to_u8())
+                b += 1u64
+            }
+            .Some(vb)
+        }
+        let hdrs: Vec<RecordHeader> = []
+        let n_hdrs: u64 = t.pick(3u64)
+        let hi: u64 = 0u64
+        while hi < n_hdrs {
+            let hval: Option<Vec<u8>> = if t.pick(2u64) == 0u64 {
+                .None
+            } else {
+                .Some([t.pick(256u64).to_u8(), t.pick(256u64).to_u8()])
+            }
+            hdrs.push(RecordHeader { key: "h-$hi", value: hval })
+            hi += 1u64
+        }
+        recs.push(Record {
+            attributes: 0i8,
+            timestamp_delta: (i * 10u64 + t.pick(50u64)).to_i64(),
+            offset_delta: i.to_i32(),
+            key,
+            value,
+            headers: hdrs,
+        })
+        i += 1u64
+    }
+    let meta: RecordBatchMeta = RecordBatchMeta.default(t.pick(10_000u64).to_i64(), 1_700_000_000_000i64)
+    let w: Writer = Writer.new()
+    RecordBatchEncoder.encode(mut w, meta, recs)?
+
+    let r: Reader = Reader.new(w.as_bytes())
+    let dec: RecordBatch = RecordBatch.decode(mut r)?
+    r.ensure_empty()?
+    assert dec.records == recs
+}
+
+test "truncation_resilience_headers_messages_and_record_batch" {
+    // 1. MetadataResponse v9 truncated at every prefix must fail cleanly without trapping.
+    let resp: MetadataResponse = MetadataResponse {
+        throttle_time_ms: 5i32,
+        brokers: [
+            MetadataResponseBroker { node_id: 1i32, host: "b1", port: 9092i32, rack: .Some("r1"), tagged_fields: [] },
+        ],
+        cluster_id: .Some("c1"),
+        controller_id: 1i32,
+        topics: [
+            MetadataResponseTopic {
+                error_code: 0i16,
+                name: .Some("t1"),
+                topic_id: Uuid.nil(),
+                is_internal: false,
+                partitions: [
+                    MetadataResponsePartition {
+                        error_code: 0i16,
+                        partition_index: 0i32,
+                        leader_id: 1i32,
+                        leader_epoch: 1i32,
+                        replica_nodes: [1i32],
+                        isr_nodes: [1i32],
+                        offline_replicas: [],
+                        tagged_fields: [],
+                    },
+                ],
+                topic_authorized_operations: 0i32,
+                tagged_fields: [],
+            },
+        ],
+        cluster_authorized_operations: 0i32,
+        tagged_fields: [],
+    }
+    let wm: Writer = Writer.new()
+    resp.encode(mut wm, 9i16)?
+    let mbytes: [u8] = wm.as_bytes()
+    let cut: u64 = 0u64
+    while cut < mbytes.len() {
+        let rm: Reader = Reader.new(mbytes[0u64..cut])
+        let res: Result<MetadataResponse, KafkaError> = try MetadataResponse.decode(mut rm, 9i16)
+        assert res.is_err()
+        cut += 1u64
+    }
+
+    // 2. RecordBatch v2 truncated at every prefix must fail cleanly.
+    let wb: Writer = Writer.new()
+    RecordBatchEncoder.encode(mut wb, RecordBatchMeta.default(0i64, 100i64), [
+        Record {
+            attributes: 0i8,
+            timestamp_delta: 0i64,
+            offset_delta: 0i32,
+            key: .Some([1u8, 2u8]),
+            value: .Some([3u8, 4u8, 5u8]),
+            headers: [RecordHeader { key: "k", value: .Some([6u8]) }],
+        },
+    ])?
+    let bbytes: [u8] = wb.as_bytes()
+    let bcut: u64 = 0u64
+    while bcut < bbytes.len() {
+        let rb: Reader = Reader.new(bbytes[0u64..bcut])
+        let res: Result<RecordBatch, KafkaError> = try RecordBatch.decode(mut rb)
+        assert res.is_err()
+        bcut += 1u64
+    }
+}
+
+test "tape_fuzz_arbitrary_bytes_never_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(96u64)
+    let buf: Vec<u8> = Vec.with_capacity<u8>(len)
+    let i: u64 = 0u64
+    while i < len {
+        buf.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    let s: [u8] = buf.view_of()
+
+    // None of these decoders may ever trap on arbitrary untrusted bytes.
+    let r1: Reader = Reader.new(s)
+    let _ = try RequestHeader.decode_auto(mut r1)
+
+    let r2: Reader = Reader.new(s)
+    let _ = try ApiVersionsResponse.decode(mut r2, 3i16)
+
+    let r3: Reader = Reader.new(s)
+    let _ = try MetadataResponse.decode(mut r3, 9i16)
+
+    let r4: Reader = Reader.new(s)
+    let _ = try ProduceRequest.decode(mut r4, 9i16)
+
+    let r5: Reader = Reader.new(s)
+    let _ = try FetchResponse.decode(mut r5, 11i16)
+
+    let r6: Reader = Reader.new(s)
+    let _ = try RecordBatch.decode(mut r6)
+    assert s.len() == len
+}

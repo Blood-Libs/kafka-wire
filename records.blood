@@ -1,0 +1,799 @@
+/// Apache Kafka RecordBatch v2 (KIP-98, magic = 2) zero-allocation reader/iterator,
+/// owned model, and single-pass encoder with Castagnoli CRC32C (`std.hash.crc32c`).
+///
+/// Header layout (61 bytes total):
+///   0..8   base_offset: i64
+///   8..12  batch_length: i32          (byte length starting at offset 12; minimum 49)
+///  12..16  partition_leader_epoch: i32
+///  16..17  magic: i8                  (must be 2)
+///  17..21  crc: u32                   (CRC32C over bytes 21..12+batch_length)
+///  21..23  attributes: i16            (bits 0..2 compression, 3 ts_type, 4 txn, 5 ctrl, 6 delete_horizon)
+///  23..27  last_offset_delta: i32
+///  27..35  base_timestamp: i64
+///  35..43  max_timestamp: i64
+///  43..51  producer_id: i64
+///  51..53  producer_epoch: i16
+///  53..57  base_sequence: i32
+///  57..61  records_count: i32
+namespace kafka_wire
+
+/// RecordBatch v2 magic byte (`2`, KIP-98).
+pub const RECORD_BATCH_MAGIC_V2: i8 = 2i8
+
+/// Total fixed byte size of a RecordBatch v2 header (`61` bytes).
+pub const RECORD_BATCH_HEADER_SIZE: u64 = 61u64
+
+/// Minimum valid `batch_length` field (`61 - 12 = 49` bytes).
+pub const RECORD_BATCH_MIN_LENGTH: i32 = 49i32
+
+/// Sentinel value indicating no producer ID (`-1`).
+pub const NO_PRODUCER_ID: i64 = -1i64
+
+/// Sentinel value indicating no producer epoch (`-1`).
+pub const NO_PRODUCER_EPOCH: i16 = -1i16
+
+/// Sentinel value indicating no partition leader epoch (`-1`).
+pub const NO_PARTITION_LEADER_EPOCH: i32 = -1i32
+
+/// Sentinel value indicating no sequence number (`-1`).
+pub const NO_SEQUENCE: i32 = -1i32
+
+/// Sentinel value indicating no timestamp (`-1`).
+pub const NO_TIMESTAMP: i64 = -1i64
+
+/// Compression codec stored in bits `0..=2` of `RecordBatchHeader.attributes`.
+@derive(Copy, Eq, Show)
+pub enum Compression {
+    None
+    Gzip
+    Snappy
+    Lz4
+    Zstd
+}
+
+/// Decode compression bits (`0..=4`) from RecordBatch attributes.
+pub fn Compression.from_bits(bits: u8) -> Compression fails { KafkaError } {
+    match bits {
+        0u8 => .None,
+        1u8 => .Gzip,
+        2u8 => .Snappy,
+        3u8 => .Lz4,
+        4u8 => .Zstd,
+        _ => fail .UnsupportedCompression { codec: bits },
+    }
+}
+
+/// Convert `Compression` to its 3-bit attributes encoding (`0..=4`).
+@inline(always)
+pub fn Compression.to_bits(c: Compression) -> i16 {
+    match c {
+        .None => 0i16,
+        .Gzip => 1i16,
+        .Snappy => 2i16,
+        .Lz4 => 3i16,
+        .Zstd => 4i16,
+    }
+}
+
+/// Timestamp semantics stored in bit `3` of `RecordBatchHeader.attributes`.
+@derive(Copy, Eq, Show)
+pub enum TimestampType {
+    CreateTime
+    LogAppendTime
+}
+
+/// Bitfield flags for a Kafka RecordBatch v2 header (`attributes`).
+@derive(Copy, Eq, Show)
+pub struct BatchFlags {
+    pub compression: Compression
+    pub timestamp_type: TimestampType
+    pub is_transactional: bool
+    pub is_control_batch: bool
+    pub has_delete_horizon: bool
+}
+
+/// Default uncompressed, non-transactional `CreateTime` batch flags.
+@inline(always)
+pub fn BatchFlags.default() -> BatchFlags {
+    BatchFlags {
+        compression: .None,
+        timestamp_type: .CreateTime,
+        is_transactional: false,
+        is_control_batch: false,
+        has_delete_horizon: false,
+    }
+}
+
+/// Pack `BatchFlags` into the 16-bit `attributes` field of a RecordBatch v2 header.
+@inline(always)
+pub fn BatchFlags.to_attributes(f: BatchFlags) -> i16 {
+    let bits: i16 = f.compression.to_bits()
+    if f.timestamp_type is .LogAppendTime {
+        bits = bits | 8i16
+    }
+    if f.is_transactional {
+        bits = bits | 16i16
+    }
+    if f.is_control_batch {
+        bits = bits | 32i16
+    }
+    if f.has_delete_horizon {
+        bits = bits | 64i16
+    }
+    bits
+}
+
+/// Decoded 61-byte Kafka RecordBatch v2 header (`@derive(Copy)`).
+@derive(Copy, Eq, Show)
+pub struct RecordBatchHeader {
+    pub base_offset: i64
+    pub batch_length: i32
+    pub partition_leader_epoch: i32
+    pub magic: i8
+    pub crc: u32
+    pub attributes: i16
+    pub last_offset_delta: i32
+    pub base_timestamp: i64
+    pub max_timestamp: i64
+    pub producer_id: i64
+    pub producer_epoch: i16
+    pub base_sequence: i32
+    pub records_count: i32
+}
+
+/// Extract compression codec from `attributes`.
+@inline(always)
+pub fn RecordBatchHeader.compression(h: RecordBatchHeader) -> Compression fails { KafkaError } {
+    Compression.from_bits((h.attributes & 7i16).to_u8())?
+}
+
+/// Extract timestamp type from bit 3 of `attributes`.
+@inline(always)
+pub fn RecordBatchHeader.timestamp_type(h: RecordBatchHeader) -> TimestampType {
+    if (h.attributes & 8i16) != 0i16 {
+        .LogAppendTime
+    } else {
+        .CreateTime
+    }
+}
+
+/// True iff bit 4 (`isTransactional`) is set.
+@inline(always)
+pub fn RecordBatchHeader.is_transactional(h: RecordBatchHeader) -> bool {
+    (h.attributes & 16i16) != 0i16
+}
+
+/// True iff bit 5 (`isControlBatch`) is set.
+@inline(always)
+pub fn RecordBatchHeader.is_control_batch(h: RecordBatchHeader) -> bool {
+    (h.attributes & 32i16) != 0i16
+}
+
+/// True iff bit 6 (`hasDeleteHorizonMs`) is set.
+@inline(always)
+pub fn RecordBatchHeader.has_delete_horizon(h: RecordBatchHeader) -> bool {
+    (h.attributes & 64i16) != 0i16
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation RecordBatchReader, RecordView & RecordHeaderIter
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` view of a single Kafka record header.
+@derive(Copy)
+pub struct RecordHeaderView {
+    pub key: [u8]
+    pub value: Option<[u8]>
+}
+
+/// Zero-allocation `@derive(Copy)` iterator over headers inside a `RecordView`.
+@derive(Copy)
+pub struct RecordHeaderIter {
+    priv data: [u8]
+    priv pos: u64
+    priv remaining_headers: u32
+}
+
+/// Number of unread record headers remaining.
+@inline(always)
+pub fn RecordHeaderIter.remaining(it: RecordHeaderIter) -> u32 {
+    it.remaining_headers
+}
+
+/// Decode the next record header (`key: UTF-8 [u8]`, `value: Option<[u8]>`) without heap allocation.
+@inline
+pub fn RecordHeaderIter.next(mut it: RecordHeaderIter) -> Option<RecordHeaderView> fails { KafkaError } {
+    if it.remaining_headers == 0u32 {
+        return .None
+    }
+    let cur: Reader = Reader.new(it.data[it.pos..it.data.len()])
+    let key_len_i32: i32 = cur.read_varint()?
+    if key_len_i32 < 0i32 {
+        fail .NegativeLength { raw: key_len_i32 }
+    }
+    let key_len: u64 = key_len_i32.to_u64()
+    let key_start: u64 = it.pos + cur.pos()
+    cur.skip(key_len)?
+    let val_len_i32: i32 = cur.read_varint()?
+    let has_val: bool = false
+    let val_start: u64 = 0u64
+    let val_len: u64 = 0u64
+    if val_len_i32 == -1i32 {
+        has_val = false
+    } else if val_len_i32 < -1i32 {
+        fail .NegativeLength { raw: val_len_i32 }
+    } else {
+        has_val = true
+        val_len = val_len_i32.to_u64()
+        val_start = it.pos + cur.pos()
+        cur.skip(val_len)?
+    }
+    it.pos += cur.pos()
+    it.remaining_headers -= 1u32
+    let key: [u8] = it.data[key_start..key_start + key_len]
+    std.bytes.validate_utf8(key) catch {
+        std.Malformed { at } => fail .InvalidUtf8 { at },
+    }
+    let value: Option<[u8]> = if has_val {
+        .Some(it.data[val_start..val_start + val_len])
+    } else {
+        .None
+    }
+    .Some(RecordHeaderView { key, value })
+}
+
+/// Zero-allocation view of a single decoded v2 `Record`.
+pub struct RecordView {
+    pub attributes: i8
+    pub timestamp_delta: i64
+    pub offset_delta: i32
+    pub key: Option<[u8]>
+    pub value: Option<[u8]>
+    pub headers_count: u32
+    priv header_iter: RecordHeaderIter
+}
+
+/// Obtain a fresh zero-allocation iterator over this record's headers.
+@inline(always)
+pub fn RecordView.headers(rv: RecordView) -> RecordHeaderIter {
+    rv.header_iter
+}
+
+/// Compute the absolute record offset (`batch.base_offset + rv.offset_delta`).
+@inline(always)
+@overflow(wrap)
+pub fn RecordView.offset(rv: RecordView, h: RecordBatchHeader) -> i64 {
+    h.base_offset + rv.offset_delta.to_i64()
+}
+
+/// Compute the absolute record timestamp (`batch.base_timestamp + rv.timestamp_delta`).
+@inline(always)
+@overflow(wrap)
+pub fn RecordView.timestamp(rv: RecordView, h: RecordBatchHeader) -> i64 {
+    h.base_timestamp + rv.timestamp_delta
+}
+
+/// Compute the record sequence number (`batch.base_sequence.wrapping_add(rv.offset_delta)`).
+@inline(always)
+@overflow(wrap)
+pub fn RecordView.sequence(rv: RecordView, h: RecordBatchHeader) -> i32 {
+    h.base_sequence + rv.offset_delta
+}
+
+/// Zero-allocation reader for a single verified RecordBatch v2.
+pub struct RecordBatchReader {
+    priv header: RecordBatchHeader
+    priv compression: Compression
+    priv records_reader: Reader
+    priv decoded_records: u32
+}
+
+/// Decode and CRC32C-verify one RecordBatch v2 from `r` with zero heap allocations.
+///
+/// Advances `r` past the entire RecordBatch (`12 + batch_length` bytes).
+@inline
+pub fn RecordBatchReader.decode(mut r: Reader) -> RecordBatchReader fails { KafkaError } {
+    let base_offset: i64 = r.read_i64()?
+    let batch_length: i32 = r.read_i32()?
+    if batch_length < RECORD_BATCH_MIN_LENGTH {
+        fail .InvalidRecordBatchLength { length: batch_length }
+    }
+    let batch_body: [u8] = r.read_slice(batch_length.to_u64())?
+    let br: Reader = Reader.with_limits(batch_body, r.limits())
+    let partition_leader_epoch: i32 = br.read_i32()?
+    let magic: i8 = br.read_i8()?
+    if magic != RECORD_BATCH_MAGIC_V2 {
+        fail .InvalidRecordBatchMagic { magic }
+    }
+    let crc: u32 = br.read_u32()?
+    let crc_payload: [u8] = batch_body[9u64..batch_body.len()]
+    let actual_crc: u32 = std.hash.crc32c(crc_payload)
+    if crc != actual_crc {
+        fail .CrcMismatch { expected: crc, actual: actual_crc }
+    }
+    let attributes: i16 = br.read_i16()?
+    let compression: Compression = Compression.from_bits((attributes & 7i16).to_u8())?
+    let last_offset_delta: i32 = br.read_i32()?
+    let base_timestamp: i64 = br.read_i64()?
+    let max_timestamp: i64 = br.read_i64()?
+    let producer_id: i64 = br.read_i64()?
+    let producer_epoch: i16 = br.read_i16()?
+    let base_sequence: i32 = br.read_i32()?
+    let records_count: i32 = br.read_i32()?
+    if records_count < 0i32 {
+        fail .InvalidRecordCount { count: records_count }
+    }
+    let rc_u32: u32 = records_count.to_u32()
+    if rc_u32 > r.limits().max_records_per_batch {
+        fail .SizeLimit { size: rc_u32.to_u64(), limit: r.limits().max_records_per_batch.to_u64() }
+    }
+    let header: RecordBatchHeader = RecordBatchHeader {
+        base_offset,
+        batch_length,
+        partition_leader_epoch,
+        magic,
+        crc,
+        attributes,
+        last_offset_delta,
+        base_timestamp,
+        max_timestamp,
+        producer_id,
+        producer_epoch,
+        base_sequence,
+        records_count,
+    }
+    let raw_records: [u8] = batch_body[49u64..batch_body.len()]
+    RecordBatchReader {
+        header,
+        compression,
+        records_reader: Reader.with_limits(raw_records, r.limits()),
+        decoded_records: 0u32,
+    }
+}
+
+/// Access the verified 61-byte `RecordBatchHeader`.
+@inline(always)
+pub fn RecordBatchReader.header(b: RecordBatchReader) -> RecordBatchHeader {
+    b.header
+}
+
+/// Access the detected `Compression` codec (`None`, `Gzip`, `Snappy`, `Lz4`, `Zstd`).
+@inline(always)
+pub fn RecordBatchReader.compression(b: RecordBatchReader) -> Compression {
+    b.compression
+}
+
+/// Access the raw records payload slice (uncompressed bytes or compressed codec payload).
+@inline(always)
+pub fn RecordBatchReader.raw_records_bytes(b: RecordBatchReader) -> [u8] {
+    b.records_reader.source()
+}
+
+/// Number of records remaining to be iterated.
+@inline(always)
+pub fn RecordBatchReader.remaining_records(b: RecordBatchReader) -> u32 {
+    b.header.records_count.to_u32() - b.decoded_records
+}
+
+/// Decode the next `RecordView` from an uncompressed RecordBatch v2 with zero heap allocations.
+@inline
+pub fn RecordBatchReader.next_record(mut b: RecordBatchReader) -> Option<RecordView> fails { KafkaError } {
+    if !(b.compression is .None) {
+        fail .UnsupportedCompression { codec: b.compression.to_bits().to_u8() }
+    }
+    let total: u32 = b.header.records_count.to_u32()
+    if b.decoded_records >= total {
+        return .None
+    }
+    let rec_len_i32: i32 = b.records_reader.read_varint()?
+    if rec_len_i32 < 0i32 {
+        fail .InvalidRecordLength { length: rec_len_i32 }
+    }
+    let rec_len: u64 = rec_len_i32.to_u64()
+    let rec_start: u64 = b.records_reader.pos()
+    b.records_reader.skip(rec_len)?
+    let rec_end: u64 = rec_start + rec_len
+    let lim: Limits = b.records_reader.limits()
+    let src: [u8] = b.records_reader.source()
+    let sr: Reader = Reader.with_limits(src[rec_start..rec_end], lim)
+    let attributes: i8 = sr.read_i8()?
+    let timestamp_delta: i64 = sr.read_varlong()?
+    let offset_delta: i32 = sr.read_varint()?
+    let key_len_i32: i32 = sr.read_varint()?
+    let has_key: bool = false
+    let key_start: u64 = 0u64
+    let key_len: u64 = 0u64
+    if key_len_i32 == -1i32 {
+        has_key = false
+    } else if key_len_i32 < -1i32 {
+        fail .NegativeLength { raw: key_len_i32 }
+    } else {
+        has_key = true
+        key_len = key_len_i32.to_u64()
+        key_start = rec_start + sr.pos()
+        sr.skip(key_len)?
+    }
+    let val_len_i32: i32 = sr.read_varint()?
+    let has_val: bool = false
+    let val_start: u64 = 0u64
+    let val_len: u64 = 0u64
+    if val_len_i32 == -1i32 {
+        has_val = false
+    } else if val_len_i32 < -1i32 {
+        fail .NegativeLength { raw: val_len_i32 }
+    } else {
+        has_val = true
+        val_len = val_len_i32.to_u64()
+        val_start = rec_start + sr.pos()
+        sr.skip(val_len)?
+    }
+    let headers_count_i32: i32 = sr.read_varint()?
+    if headers_count_i32 < 0i32 {
+        fail .NegativeLength { raw: headers_count_i32 }
+    }
+    let headers_count: u32 = headers_count_i32.to_u32()
+    // Each header requires at least 2 bytes (key_len varint + value_len varint).
+    if headers_count.to_u64() > sr.remaining() / 2u64 {
+        fail .UnexpectedEof { offset: sr.pos(), needed: headers_count.to_u64() * 2u64 }
+    }
+    let hdr_start: u64 = rec_start + sr.pos()
+    b.decoded_records += 1u32
+    let key: Option<[u8]> = if has_key {
+        .Some(src[key_start..key_start + key_len])
+    } else {
+        .None
+    }
+    let value: Option<[u8]> = if has_val {
+        .Some(src[val_start..val_start + val_len])
+    } else {
+        .None
+    }
+    let header_iter: RecordHeaderIter = RecordHeaderIter {
+        data: src[hdr_start..rec_end],
+        pos: 0u64,
+        remaining_headers: headers_count,
+    }
+    .Some(RecordView {
+        attributes,
+        timestamp_delta,
+        offset_delta,
+        key,
+        value,
+        headers_count,
+        header_iter,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Owned RecordBatch Model & RecordBatchEncoder
+// ---------------------------------------------------------------------------
+
+/// Owned key/value header on a Kafka v2 record.
+@derive(Eq, Show)
+pub struct RecordHeader {
+    pub key: str
+    pub value: Option<Vec<u8>>
+}
+
+/// Owned Kafka v2 record.
+@derive(Eq, Show)
+pub struct Record {
+    pub attributes: i8
+    pub timestamp_delta: i64
+    pub offset_delta: i32
+    pub key: Option<Vec<u8>>
+    pub value: Option<Vec<u8>>
+    pub headers: Vec<RecordHeader>
+}
+
+/// Construct a default uncompressed `Record` with empty headers.
+pub fn Record.new(
+    offset_delta: i32,
+    timestamp_delta: i64,
+    move key: Option<Vec<u8>>,
+    move value: Option<Vec<u8>>,
+) -> Record {
+    Record {
+        attributes: 0i8,
+        timestamp_delta,
+        offset_delta,
+        key,
+        value,
+        headers: [],
+    }
+}
+
+/// Owned decoded Kafka RecordBatch v2.
+@derive(Eq, Show)
+pub struct RecordBatch {
+    pub header: RecordBatchHeader
+    pub records: Vec<Record>
+}
+
+/// Decode one uncompressed RecordBatch v2 (verifying magic and CRC32C) into an owned `RecordBatch`.
+pub fn RecordBatch.decode(mut r: Reader) -> RecordBatch fails { KafkaError } {
+    let br: RecordBatchReader = RecordBatchReader.decode(mut r)?
+    let header: RecordBatchHeader = br.header()
+    let count: u64 = header.records_count.to_u64()
+    if !(br.compression() is .None) {
+        fail .UnsupportedCompression { codec: br.compression().to_bits().to_u8() }
+    }
+    let records: Vec<Record> = Vec.with_capacity<Record>(count)
+    loop {
+        match br.next_record()? {
+            .None => break,
+            .Some(rv) => {
+                let owned_key: Option<Vec<u8>> = match rv.key {
+                    .Some(ks) => {
+                        let kv: Vec<u8> = Vec.with_capacity<u8>(ks.len())
+                        kv.push_bytes(ks)
+                        .Some(kv)
+                    },
+                    .None => .None,
+                }
+                let owned_val: Option<Vec<u8>> = match rv.value {
+                    .Some(vs) => {
+                        let vv: Vec<u8> = Vec.with_capacity<u8>(vs.len())
+                        vv.push_bytes(vs)
+                        .Some(vv)
+                    },
+                    .None => .None,
+                }
+                let hdrs: Vec<RecordHeader> = Vec.with_capacity<RecordHeader>(rv.headers_count.to_u64())
+                let hit: RecordHeaderIter = rv.headers()
+                loop {
+                    match hit.next()? {
+                        .None => break,
+                        .Some(hv) => {
+                            let hkey: str = std.bytes.to_str(hv.key) catch {
+                                std.Malformed { at } => fail .InvalidUtf8 { at },
+                            }
+                            let hval: Option<Vec<u8>> = match hv.value {
+                                .Some(hvs) => {
+                                    let hvv: Vec<u8> = Vec.with_capacity<u8>(hvs.len())
+                                    hvv.push_bytes(hvs)
+                                    .Some(hvv)
+                                },
+                                .None => .None,
+                            }
+                            hdrs.push(RecordHeader { key: hkey, value: hval })
+                        },
+                    }
+                }
+                records.push(Record {
+                    attributes: rv.attributes,
+                    timestamp_delta: rv.timestamp_delta,
+                    offset_delta: rv.offset_delta,
+                    key: owned_key,
+                    value: owned_val,
+                    headers: hdrs,
+                })
+            },
+        }
+    }
+    RecordBatch { header, records }
+}
+
+/// Decode all consecutive RecordBatch v2 entries from `data`.
+pub fn RecordBatch.decode_all(data: [u8]) -> Vec<RecordBatch> fails { KafkaError } {
+    let r: Reader = Reader.new(data)
+    let out: Vec<RecordBatch> = []
+    while !r.is_empty() {
+        out.push(RecordBatch.decode(mut r)?)
+    }
+    out
+}
+
+/// Metadata options for `RecordBatchEncoder.encode`.
+@derive(Copy, Eq, Show)
+pub struct RecordBatchMeta {
+    pub base_offset: i64
+    pub partition_leader_epoch: i32
+    pub timestamp_type: TimestampType
+    pub is_transactional: bool
+    pub is_control_batch: bool
+    pub has_delete_horizon: bool
+    pub base_timestamp: i64
+    pub producer_id: i64
+    pub producer_epoch: i16
+    pub base_sequence: i32
+}
+
+/// Construct default non-transactional `RecordBatchMeta` with standard Kafka `-1` sentinels.
+pub fn RecordBatchMeta.default(base_offset: i64, base_timestamp: i64) -> RecordBatchMeta {
+    RecordBatchMeta {
+        base_offset,
+        partition_leader_epoch: NO_PARTITION_LEADER_EPOCH,
+        timestamp_type: .CreateTime,
+        is_transactional: false,
+        is_control_batch: false,
+        has_delete_horizon: false,
+        base_timestamp,
+        producer_id: NO_PRODUCER_ID,
+        producer_epoch: NO_PRODUCER_EPOCH,
+        base_sequence: NO_SEQUENCE,
+    }
+}
+
+/// Compute the exact encoded body byte length of a single v2 `Record` (excluding its leading length varint).
+priv fn record_body_size(rec: Record) -> u64 fails { KafkaError } {
+    let sz: u64 = 1u64
+    sz += varlong_size(rec.timestamp_delta)
+    sz += varint_size(rec.offset_delta)
+    match rec.key {
+        .Some(k) => {
+            if k.len() > 0x7FFF_FFFFu64 {
+                fail .LengthOverflow { len: k.len() }
+            }
+            sz += varint_size(k.len().to_i32()) + k.len()
+        },
+        .None => sz += varint_size(-1i32),
+    }
+    match rec.value {
+        .Some(v) => {
+            if v.len() > 0x7FFF_FFFFu64 {
+                fail .LengthOverflow { len: v.len() }
+            }
+            sz += varint_size(v.len().to_i32()) + v.len()
+        },
+        .None => sz += varint_size(-1i32),
+    }
+    if rec.headers.len() > 0x7FFF_FFFFu64 {
+        fail .LengthOverflow { len: rec.headers.len() }
+    }
+    sz += varint_size(rec.headers.len().to_i32())
+    let i: u64 = 0u64
+    while i < rec.headers.len() {
+        let hk_len: u64 = rec.headers[i].key.len()
+        if hk_len > 0x7FFF_FFFFu64 {
+            fail .LengthOverflow { len: hk_len }
+        }
+        sz += varint_size(hk_len.to_i32()) + hk_len
+        match rec.headers[i].value {
+            .Some(hv) => {
+                if hv.len() > 0x7FFF_FFFFu64 {
+                    fail .LengthOverflow { len: hv.len() }
+                }
+                sz += varint_size(hv.len().to_i32()) + hv.len()
+            },
+            .None => sz += varint_size(-1i32),
+        }
+        i += 1u64
+    }
+    sz
+}
+
+/// Encode a single v2 `Record` (length varint + fields + headers) into `w`.
+priv fn encode_record_v2(mut w: Writer, rec: Record) fails { KafkaError } {
+    let body_sz: u64 = record_body_size(rec)?
+    if body_sz > 0x7FFF_FFFFu64 {
+        fail .LengthOverflow { len: body_sz }
+    }
+    w.write_varint(body_sz.to_i32())
+    w.write_i8(rec.attributes)
+    w.write_varlong(rec.timestamp_delta)
+    w.write_varint(rec.offset_delta)
+    match rec.key {
+        .Some(k) => {
+            w.write_varint(k.len().to_i32())
+            w.write_raw(k)
+        },
+        .None => w.write_varint(-1i32),
+    }
+    match rec.value {
+        .Some(v) => {
+            w.write_varint(v.len().to_i32())
+            w.write_raw(v)
+        },
+        .None => w.write_varint(-1i32),
+    }
+    w.write_varint(rec.headers.len().to_i32())
+    let i: u64 = 0u64
+    while i < rec.headers.len() {
+        let hk: str = rec.headers[i].key.clone()
+        w.write_varint(hk.len().to_i32())
+        w.write_raw(std.bytes.of_str(hk))
+        match rec.headers[i].value {
+            .Some(hv) => {
+                w.write_varint(hv.len().to_i32())
+                w.write_raw(hv)
+            },
+            .None => w.write_varint(-1i32),
+        }
+        i += 1u64
+    }
+}
+
+/// Single-pass RecordBatch v2 encoder that computes `batch_length`, `last_offset_delta`,
+/// `max_timestamp`, `records_count`, and Castagnoli `crc32c` automatically.
+@derive(Copy, Eq, Show)
+pub struct RecordBatchEncoder {}
+
+/// Encode `records` with `meta` into `w` as an uncompressed RecordBatch v2, computing
+/// `batch_length` and `crc32c` automatically.
+@overflow(wrap)
+pub fn RecordBatchEncoder.encode(
+    mut w: Writer,
+    meta: RecordBatchMeta,
+    records: [Record],
+) fails { KafkaError } {
+    if records.len() > 0x7FFF_FFFFu64 {
+        fail .LengthOverflow { len: records.len() }
+    }
+    let last_offset_delta: i32 = 0i32
+    let max_ts_delta: i64 = 0i64
+    let i: u64 = 0u64
+    while i < records.len() {
+        if i == 0u64 || records[i].offset_delta > last_offset_delta {
+            last_offset_delta = records[i].offset_delta
+        }
+        if i == 0u64 || records[i].timestamp_delta > max_ts_delta {
+            max_ts_delta = records[i].timestamp_delta
+        }
+        i += 1u64
+    }
+    let max_timestamp: i64 = meta.base_timestamp + max_ts_delta
+    let attributes: i16 = BatchFlags {
+        compression: .None,
+        timestamp_type: meta.timestamp_type,
+        is_transactional: meta.is_transactional,
+        is_control_batch: meta.is_control_batch,
+        has_delete_horizon: meta.has_delete_horizon,
+    }.to_attributes()
+
+    w.write_i64(meta.base_offset)
+    let len_at: u64 = w.len()
+    w.write_i32(0i32)
+    let after_len: u64 = w.len()
+    w.write_i32(meta.partition_leader_epoch)
+    w.write_i8(RECORD_BATCH_MAGIC_V2)
+    let crc_at: u64 = w.len()
+    w.write_u32(0u32)
+    let crc_start: u64 = w.len()
+
+    w.write_i16(attributes)
+    w.write_i32(last_offset_delta)
+    w.write_i64(meta.base_timestamp)
+    w.write_i64(max_timestamp)
+    w.write_i64(meta.producer_id)
+    w.write_i16(meta.producer_epoch)
+    w.write_i32(meta.base_sequence)
+    w.write_i32(records.len().to_i32())
+
+    let j: u64 = 0u64
+    while j < records.len() {
+        encode_record_v2(mut w, records[j])?
+        j += 1u64
+    }
+
+    let batch_end: u64 = w.len()
+    let batch_len: u64 = batch_end - after_len
+    if batch_len > 0x7FFF_FFFFu64 {
+        fail .LengthOverflow { len: batch_len }
+    }
+    w.patch_i32_be(len_at, batch_len.to_i32())
+    let crc: u32 = std.hash.crc32c(w.as_bytes()[crc_start..batch_end])
+    w.patch_u32_be(crc_at, crc)
+}
+
+/// Encode an owned `RecordBatch` into `w`, recomputing `batch_length`, `records_count`, and `crc32c`.
+pub fn RecordBatchEncoder.encode_batch(mut w: Writer, batch: RecordBatch) fails { KafkaError } {
+    let h: RecordBatchHeader = batch.header
+    let comp: Compression = h.compression()?
+    if !(comp is .None) {
+        fail .UnsupportedCompression { codec: comp.to_bits().to_u8() }
+    }
+    let meta: RecordBatchMeta = RecordBatchMeta {
+        base_offset: h.base_offset,
+        partition_leader_epoch: h.partition_leader_epoch,
+        timestamp_type: h.timestamp_type(),
+        is_transactional: h.is_transactional(),
+        is_control_batch: h.is_control_batch(),
+        has_delete_horizon: h.has_delete_horizon(),
+        base_timestamp: h.base_timestamp,
+        producer_id: h.producer_id,
+        producer_epoch: h.producer_epoch,
+        base_sequence: h.base_sequence,
+    }
+    RecordBatchEncoder.encode(mut w, meta, batch.records)?
+}

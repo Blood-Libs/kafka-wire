@@ -1,0 +1,347 @@
+/// Unit tests and zero-allocation `@budget(max_heap_allocs: 0)` proofs for
+/// Kafka RecordBatch v2 (KIP-98), CRC32C verification, and zero-copy views.
+namespace kafka_wire
+
+test "record_batch_official_kafka_protocol_rs_vector" {
+    // Exact 79-byte RecordBatch v2 vector from tychedelia/kafka-protocol-rs src/records.rs doc test.
+    let wire: [u8; 79] = [
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x43u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x02u8, 0x73u8, 0x6Du8, 0x29u8, 0x7Bu8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x22u8, 0x01u8, 0xD0u8,
+        0x0Fu8, 0x02u8, 0x0Au8, 0x68u8, 0x65u8, 0x6Cu8, 0x6Cu8, 0x6Fu8,
+        0x0Au8, 0x77u8, 0x6Fu8, 0x72u8, 0x6Cu8, 0x64u8, 0x00u8,
+    ]
+    let r: Reader = Reader.new(wire)
+    let batch: RecordBatch = RecordBatch.decode(mut r)?
+    r.ensure_empty()?
+
+    assert batch.header.magic == 2i8
+    assert batch.header.crc == 0x736D_297Bu32
+    assert batch.header.batch_length == 0x43i32
+    assert batch.header.records_count == 1i32
+    assert batch.header.compression()? is .None
+    assert batch.records.len() == 1u64
+    assert batch.records[0u64].key == .Some([0x68u8, 0x65u8, 0x6Cu8, 0x6Cu8, 0x6Fu8])
+    assert batch.records[0u64].value == .Some([0x77u8, 0x6Fu8, 0x72u8, 0x6Cu8, 0x64u8])
+    assert batch.records[0u64].headers.is_empty()
+}
+
+test "record_batch_encoder_decoder_roundtrip_and_crc32c" {
+    let recs: Vec<Record> = [
+        Record {
+            attributes: 0i8,
+            timestamp_delta: 0i64,
+            offset_delta: 0i32,
+            key: .Some([0x6Bu8, 0x30u8]),
+            value: .Some([0x76u8, 0x61u8, 0x6Cu8, 0x2Du8, 0x30u8]),
+            headers: [
+                RecordHeader { key: "trace-id", value: .Some([1u8, 2u8, 3u8, 4u8]) },
+                RecordHeader { key: "empty-flag", value: .None },
+            ],
+        },
+        Record {
+            attributes: 0i8,
+            timestamp_delta: 250i64,
+            offset_delta: 1i32,
+            key: .None,
+            value: .Some([0xFFu8, 0x00u8, 0xAAu8]),
+            headers: [],
+        },
+        Record {
+            attributes: 0i8,
+            timestamp_delta: 1000i64,
+            offset_delta: 2i32,
+            key: .Some([0x6Bu8, 0x32u8]),
+            value: .None,
+            headers: [
+                RecordHeader { key: "region", value: .Some(std.bytes.of_str("SãoPaulo")) },
+            ],
+        },
+    ]
+    let meta: RecordBatchMeta = RecordBatchMeta {
+        base_offset: 10_000i64,
+        partition_leader_epoch: 7i32,
+        timestamp_type: .LogAppendTime,
+        is_transactional: true,
+        is_control_batch: false,
+        has_delete_horizon: true,
+        base_timestamp: 1_767_225_600_000i64,
+        producer_id: 9001i64,
+        producer_epoch: 3i16,
+        base_sequence: 40i32,
+    }
+    let w: Writer = Writer.new()
+    RecordBatchEncoder.encode(mut w, meta, recs)?
+
+    // Independently check CRC32C at bytes 17..21 over bytes 21..end
+    let raw: [u8] = w.as_bytes()
+    let stored_crc: u32 = std.bytes.load_u32_be(raw, 17u64)
+    let computed_crc: u32 = std.hash.crc32c(raw[21u64..raw.len()])
+    assert stored_crc == computed_crc
+
+    let r: Reader = Reader.new(raw)
+    let dec: RecordBatch = RecordBatch.decode(mut r)?
+    r.ensure_empty()?
+    assert dec.header.base_offset == 10_000i64
+    assert dec.header.partition_leader_epoch == 7i32
+    assert dec.header.last_offset_delta == 2i32
+    assert dec.header.base_timestamp == 1_767_225_600_000i64
+    assert dec.header.max_timestamp == 1_767_225_601_000i64
+    assert dec.header.producer_id == 9001i64
+    assert dec.header.producer_epoch == 3i16
+    assert dec.header.base_sequence == 40i32
+    assert dec.header.records_count == 3i32
+    assert dec.header.timestamp_type() is .LogAppendTime
+    assert dec.header.is_transactional()
+    assert !dec.header.is_control_batch()
+    assert dec.header.has_delete_horizon()
+    assert dec.records == recs
+
+    // Re-encode via encode_batch yields identical bytes
+    let w2: Writer = Writer.new()
+    RecordBatchEncoder.encode_batch(mut w2, dec)?
+    assert w2.as_bytes() == raw
+}
+
+test "record_batch_crc_mismatch_and_compression_detection" {
+    let w: Writer = Writer.new()
+    let meta: RecordBatchMeta = RecordBatchMeta.default(0i64, 1000i64)
+    let rec: Record = Record.new(0i32, 0i64, .Some([1u8]), .Some([2u8]))
+    RecordBatchEncoder.encode(mut w, meta, [rec])?
+
+    // Flip 1 bit in the payload -> CrcMismatch
+    let corrupted: Vec<u8> = Writer.into_vec(move w)
+    let last_idx: u64 = corrupted.len() - 1u64
+    corrupted[last_idx] = corrupted[last_idx] ^ 0x01u8
+    let rc: Reader = Reader.new(corrupted)
+    let crc_err: bool = try {
+        let _ = RecordBatchReader.decode(mut rc)?
+        false
+    } catch {
+        KafkaError.CrcMismatch { .. } => true,
+        _ => ?,
+    }
+    assert crc_err
+
+    // Build a valid CRC32C header with compression = Zstd (4)
+    let wz: Writer = Writer.new()
+    wz.write_i64(50i64)
+    let len_at: u64 = wz.len()
+    wz.write_i32(0i32)
+    let after_len: u64 = wz.len()
+    wz.write_i32(1i32)
+    wz.write_i8(2i8)
+    let crc_at: u64 = wz.len()
+    wz.write_u32(0u32)
+    let crc_start: u64 = wz.len()
+    wz.write_i16(BatchFlags {
+        compression: .Zstd,
+        timestamp_type: .CreateTime,
+        is_transactional: false,
+        is_control_batch: false,
+        has_delete_horizon: false,
+    }.to_attributes())
+    wz.write_i32(0i32)
+    wz.write_i64(100i64)
+    wz.write_i64(100i64)
+    wz.write_i64(-1i64)
+    wz.write_i16(-1i16)
+    wz.write_i32(-1i32)
+    wz.write_i32(1i32)
+    wz.write_raw([0x28u8, 0xB5u8, 0x2Fu8, 0xFDu8])
+    let end_at: u64 = wz.len()
+    wz.patch_i32_be(len_at, (end_at - after_len).to_i32())
+    wz.patch_u32_be(crc_at, std.hash.crc32c(wz.as_bytes()[crc_start..end_at]))
+
+    let rz: Reader = Reader.new(wz.as_bytes())
+    let br: RecordBatchReader = RecordBatchReader.decode(mut rz)?
+    assert br.compression() is .Zstd
+    assert br.raw_records_bytes() == [0x28u8, 0xB5u8, 0x2Fu8, 0xFDu8]
+    let comp_err: bool = try {
+        let _ = br.next_record()?
+        false
+    } catch {
+        KafkaError.UnsupportedCompression { codec: 4u8 } => true,
+        _ => ?,
+    }
+    assert comp_err
+}
+
+test "record_batch_rejects_malicious_header_count_and_bad_magic" {
+    // Magic byte = 1 (legacy MessageSet v1) -> InvalidRecordBatchMagic
+    let wm: Writer = Writer.new()
+    wm.write_i64(0i64)
+    wm.write_i32(49i32)
+    wm.write_i32(0i32)
+    wm.write_i8(1i8)
+    let k: u64 = 0u64
+    while k < 44u64 {
+        wm.write_u8(0u8)
+        k += 1u64
+    }
+    let rm: Reader = Reader.new(wm.as_bytes())
+    let bad_magic: bool = try {
+        let _ = RecordBatchReader.decode(mut rm)?
+        false
+    } catch {
+        KafkaError.InvalidRecordBatchMagic { magic: 1i8 } => true,
+        _ => ?,
+    }
+    assert bad_magic
+
+    // Record claiming i32::MAX headers inside a 10-byte record (upstream regression test).
+    let wh: Writer = Writer.new()
+    wh.write_i64(0i64)
+    let len_at: u64 = wh.len()
+    wh.write_i32(0i32)
+    let after_len: u64 = wh.len()
+    wh.write_i32(0i32)
+    wh.write_i8(2i8)
+    let crc_at: u64 = wh.len()
+    wh.write_u32(0u32)
+    let crc_start: u64 = wh.len()
+    wh.write_i16(0i16)
+    wh.write_i32(0i32)
+    wh.write_i64(0i64)
+    wh.write_i64(0i64)
+    wh.write_i64(-1i64)
+    wh.write_i16(-1i16)
+    wh.write_i32(-1i32)
+    wh.write_i32(1i32)
+    wh.write_raw([0x14u8, 0u8, 0u8, 0u8, 1u8, 1u8, 0xFEu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x0Fu8])
+    let end_at: u64 = wh.len()
+    wh.patch_i32_be(len_at, (end_at - after_len).to_i32())
+    wh.patch_u32_be(crc_at, std.hash.crc32c(wh.as_bytes()[crc_start..end_at]))
+
+    let rh: Reader = Reader.new(wh.as_bytes())
+    let br: RecordBatchReader = RecordBatchReader.decode(mut rh)?
+    let rejected: bool = try {
+        let _ = br.next_record()?
+        false
+    } catch {
+        KafkaError.UnexpectedEof { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Budget Proofs (@budget(max_heap_allocs: 0))
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_headers_and_primitives(req_wire: [u8], resp_wire: [u8]) -> u64 fails { KafkaError } {
+    let r1: Reader = Reader.new(req_wire)
+    let rh: RequestHeaderView = RequestHeaderView.decode_auto(mut r1)?
+    r1.ensure_empty()?
+
+    let r2: Reader = Reader.new(resp_wire)
+    let resh: ResponseHeaderView = ResponseHeaderView.decode(mut r2, 1i16)?
+    r2.ensure_empty()?
+
+    let cid_len: u64 = match rh.client_id_bytes(req_wire) {
+        .Some(s) => s.len(),
+        .None => 0u64,
+    }
+    rh.correlation_id.to_u64() + resh.correlation_id.to_u64() + cid_len + rh.tagged_field_count.to_u64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_record_batch_scan(wire: [u8]) -> u64 fails { KafkaError } {
+    let r: Reader = Reader.new(wire)
+    let br: RecordBatchReader = RecordBatchReader.decode(mut r)?
+    r.ensure_empty()?
+    let hdr: RecordBatchHeader = br.header()
+    let total_bytes: u64 = hdr.records_count.to_u64()
+    loop {
+        match br.next_record()? {
+            .None => break,
+            .Some(rv) => {
+                let _ = rv.offset(hdr)
+                let _ = rv.timestamp(hdr)
+                let _ = rv.sequence(hdr)
+                match rv.key {
+                    .Some(k) => total_bytes += k.len(),
+                    .None => {},
+                }
+                match rv.value {
+                    .Some(v) => total_bytes += v.len(),
+                    .None => {},
+                }
+                let hit: RecordHeaderIter = rv.headers()
+                loop {
+                    match hit.next()? {
+                        .None => break,
+                        .Some(hv) => {
+                            total_bytes += hv.key.len()
+                            match hv.value {
+                                .Some(v) => total_bytes += v.len(),
+                                .None => {},
+                            }
+                        },
+                    }
+                }
+            },
+        }
+    }
+    total_bytes
+}
+
+test "budget_zero_heap_allocs_headers" {
+    let req_h: RequestHeader = RequestHeader {
+        api_key: 3i16,
+        api_version: 9i16,
+        correlation_id: 42i32,
+        client_id: .Some("zero-alloc-client"),
+        tagged_fields: [TaggedField { tag: 1u32, data: [0xABu8, 0xCDu8] }],
+    }
+    let w1: Writer = Writer.new()
+    req_h.encode_auto(mut w1)?
+
+    let resp_h: ResponseHeader = ResponseHeader {
+        correlation_id: 42i32,
+        tagged_fields: [TaggedField { tag: 0u32, data: [0x01u8] }],
+    }
+    let w2: Writer = Writer.new()
+    resp_h.encode(mut w2, 1i16)?
+
+    let sum: u64 = zero_alloc_headers_and_primitives(w1.as_bytes(), w2.as_bytes())?
+    assert sum == 42u64 + 42u64 + 17u64 + 1u64
+}
+
+test "budget_zero_heap_allocs_record_batch_and_records" {
+    let recs: Vec<Record> = [
+        Record {
+            attributes: 0i8,
+            timestamp_delta: 0i64,
+            offset_delta: 0i32,
+            key: .Some([1u8, 2u8, 3u8]),
+            value: .Some([10u8, 20u8, 30u8, 40u8]),
+            headers: [
+                RecordHeader { key: "k1", value: .Some([99u8, 98u8]) },
+                RecordHeader { key: "k2", value: .None },
+            ],
+        },
+        Record {
+            attributes: 0i8,
+            timestamp_delta: 15i64,
+            offset_delta: 1i32,
+            key: .None,
+            value: .Some([55u8, 66u8]),
+            headers: [
+                RecordHeader { key: "env", value: .Some([112u8, 114u8, 111u8, 100u8]) },
+            ],
+        },
+    ]
+    let w: Writer = Writer.new()
+    RecordBatchEncoder.encode(mut w, RecordBatchMeta.default(100i64, 5000i64), recs)?
+
+    let acc: u64 = zero_alloc_record_batch_scan(w.as_bytes())?
+    // 2 records + (3+4) + (2+2 + 2+0) + (0+2) + (3+4) = 2 + 7 + 6 + 2 + 7 = 24
+    assert acc == 24u64
+}

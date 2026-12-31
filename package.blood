@@ -1,0 +1,12 @@
+/// Pure Blood sans-I/O codec for the Apache Kafka Binary Wire Protocol:
+/// Request/Response Headers v0–v2, KIP-482 Flexible Versions (compact/varint/tagged fields),
+/// 9 core Kafka RPC APIs across classical and flexible versions, and RecordBatch v2 (KIP-98)
+/// with Castagnoli CRC32C verification via `std.hash.crc32c`.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "kafka_wire"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

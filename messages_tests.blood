@@ -1,0 +1,710 @@
+/// Round-trip tests across all 9 core Apache Kafka APIs in both classical and
+/// KIP-482 flexible versions (ApiVersions, Metadata, Produce, Fetch, ListOffsets,
+/// OffsetCommit, OffsetFetch, FindCoordinator, Heartbeat).
+namespace kafka_wire
+
+test "api_versions_v0_v1_v3_roundtrip" {
+    // Request v0 (empty body)
+    let r0: ApiVersionsRequest = ApiVersionsRequest.default()
+    let w0: Writer = Writer.new()
+    r0.encode(mut w0, 0i16)?
+    assert w0.is_empty()
+    let rd0: Reader = Reader.new(w0.as_bytes())
+    assert ApiVersionsRequest.decode(mut rd0, 0i16)? == r0
+
+    // Request v3 (flexible)
+    let r3: ApiVersionsRequest = ApiVersionsRequest {
+        client_software_name: "blood-kafka",
+        client_software_version: "0.1.0",
+        tagged_fields: [TaggedField { tag: 2u32, data: [0x09u8] }],
+    }
+    let w3: Writer = Writer.new()
+    r3.encode(mut w3, 3i16)?
+    let rd3: Reader = Reader.new(w3.as_bytes())
+    assert ApiVersionsRequest.decode(mut rd3, 3i16)? == r3
+    rd3.ensure_empty()?
+
+    // Response v0 (classic, no throttle)
+    let resp0: ApiVersionsResponse = ApiVersionsResponse {
+        error_code: 0i16,
+        api_keys: [ApiVersion.new(0i16, 0i16, 9i16), ApiVersion.new(18i16, 0i16, 3i16)],
+        throttle_time_ms: 0i32,
+        supported_features: [],
+        finalized_features_epoch: -1i64,
+        finalized_features: [],
+        zk_migration_ready: false,
+        tagged_fields: [],
+    }
+    let wr0: Writer = Writer.new()
+    resp0.encode(mut wr0, 0i16)?
+    let rdr0: Reader = Reader.new(wr0.as_bytes())
+    assert ApiVersionsResponse.decode(mut rdr0, 0i16)? == resp0
+    rdr0.ensure_empty()?
+
+    // Response v3 (flexible with known tagged fields 0..3 + unknown tag 9)
+    let resp3: ApiVersionsResponse = ApiVersionsResponse {
+        error_code: 0i16,
+        api_keys: [
+            ApiVersion.new(0i16, 3i16, 9i16),
+            ApiVersion.new(1i16, 4i16, 12i16),
+            ApiVersion.new(3i16, 0i16, 12i16),
+        ],
+        throttle_time_ms: 15i32,
+        supported_features: [
+            SupportedFeatureKey { name: "metadata.version", min_version: 1i16, max_version: 19i16, tagged_fields: [] },
+        ],
+        finalized_features_epoch: 42i64,
+        finalized_features: [
+            FinalizedFeatureKey { name: "metadata.version", max_version_level: 19i16, min_version_level: 19i16, tagged_fields: [] },
+        ],
+        zk_migration_ready: true,
+        tagged_fields: [TaggedField { tag: 9u32, data: [0xBEu8, 0xEFu8] }],
+    }
+    let wr3: Writer = Writer.new()
+    resp3.encode(mut wr3, 3i16)?
+    let rdr3: Reader = Reader.new(wr3.as_bytes())
+    assert ApiVersionsResponse.decode(mut rdr3, 3i16)? == resp3
+    rdr3.ensure_empty()?
+    assert ApiVersionsResponse.header_version(3i16) == 0i16
+}
+
+test "metadata_v0_v8_v9_v12_roundtrip" {
+    // Request v0, v8, v9, v12
+    let req9: MetadataRequest = MetadataRequest {
+        topics: .Some([MetadataRequestTopic.by_name("orders"), MetadataRequestTopic.by_name("payments")]),
+        allow_auto_topic_creation: false,
+        include_cluster_authorized_operations: true,
+        include_topic_authorized_operations: true,
+        tagged_fields: [],
+    }
+    let wr9: Writer = Writer.new()
+    req9.encode(mut wr9, 9i16)?
+    let rr9: Reader = Reader.new(wr9.as_bytes())
+    assert MetadataRequest.decode(mut rr9, 9i16)? == req9
+    rr9.ensure_empty()?
+
+    // Request v12 with topic_id UUID
+    let tid: Uuid = Uuid.from_bytes([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8])
+    let req12: MetadataRequest = MetadataRequest {
+        topics: .Some([MetadataRequestTopic { topic_id: tid, name: .None, tagged_fields: [] }]),
+        allow_auto_topic_creation: true,
+        include_cluster_authorized_operations: false,
+        include_topic_authorized_operations: true,
+        tagged_fields: [],
+    }
+    let wr12: Writer = Writer.new()
+    req12.encode(mut wr12, 12i16)?
+    let rr12: Reader = Reader.new(wr12.as_bytes())
+    assert MetadataRequest.decode(mut rr12, 12i16)? == req12
+    rr12.ensure_empty()?
+
+    // Response v0 (classic minimal)
+    let resp0: MetadataResponse = MetadataResponse {
+        throttle_time_ms: 0i32,
+        brokers: [
+            MetadataResponseBroker { node_id: 1i32, host: "b1.local", port: 9092i32, rack: .None, tagged_fields: [] },
+        ],
+        cluster_id: .None,
+        controller_id: -1i32,
+        topics: [
+            MetadataResponseTopic {
+                error_code: 0i16,
+                name: .Some("events"),
+                topic_id: Uuid.nil(),
+                is_internal: false,
+                partitions: [
+                    MetadataResponsePartition {
+                        error_code: 0i16,
+                        partition_index: 0i32,
+                        leader_id: 1i32,
+                        leader_epoch: -1i32,
+                        replica_nodes: [1i32, 2i32],
+                        isr_nodes: [1i32, 2i32],
+                        offline_replicas: [],
+                        tagged_fields: [],
+                    },
+                ],
+                topic_authorized_operations: -2_147_483_648i32,
+                tagged_fields: [],
+            },
+        ],
+        cluster_authorized_operations: -2_147_483_648i32,
+        tagged_fields: [],
+    }
+    let w0: Writer = Writer.new()
+    resp0.encode(mut w0, 0i16)?
+    let r0: Reader = Reader.new(w0.as_bytes())
+    assert MetadataResponse.decode(mut r0, 0i16)? == resp0
+    r0.ensure_empty()?
+
+    // Response v9 (flexible) & v12 (flexible + topic_id)
+    let resp12: MetadataResponse = MetadataResponse {
+        throttle_time_ms: 10i32,
+        brokers: [
+            MetadataResponseBroker { node_id: 1i32, host: "kafka-1.internal", port: 9092i32, rack: .Some("us-east-1a"), tagged_fields: [] },
+            MetadataResponseBroker { node_id: 2i32, host: "kafka-2.internal", port: 9092i32, rack: .Some("us-east-1b"), tagged_fields: [] },
+        ],
+        cluster_id: .Some("cluster-prod-01"),
+        controller_id: 1i32,
+        topics: [
+            MetadataResponseTopic {
+                error_code: 0i16,
+                name: .Some("telemetry"),
+                topic_id: tid,
+                is_internal: false,
+                partitions: [
+                    MetadataResponsePartition {
+                        error_code: 0i16,
+                        partition_index: 0i32,
+                        leader_id: 1i32,
+                        leader_epoch: 12i32,
+                        replica_nodes: [1i32, 2i32],
+                        isr_nodes: [1i32],
+                        offline_replicas: [2i32],
+                        tagged_fields: [],
+                    },
+                ],
+                topic_authorized_operations: 0x0FFFi32,
+                tagged_fields: [],
+            },
+        ],
+        cluster_authorized_operations: -2_147_483_648i32,
+        tagged_fields: [TaggedField { tag: 0u32, data: [0x77u8] }],
+    }
+    let w12: Writer = Writer.new()
+    resp12.encode(mut w12, 12i16)?
+    let r12: Reader = Reader.new(w12.as_bytes())
+    assert MetadataResponse.decode(mut r12, 12i16)? == resp12
+    r12.ensure_empty()?
+}
+
+test "produce_v3_v8_v9_with_record_batch_roundtrip" {
+    let bw: Writer = Writer.new()
+    RecordBatchEncoder.encode(mut bw, RecordBatchMeta.default(0i64, 1_700_000_000_000i64), [
+        Record.new(0i32, 0i64, .Some([0x6Bu8]), .Some([0x76u8, 0x31u8])),
+        Record.new(1i32, 5i64, .Some([0x6Cu8]), .Some([0x76u8, 0x32u8])),
+    ])?
+    let batch_bytes: Vec<u8> = Writer.into_vec(move bw)
+
+    let req: ProduceRequest = ProduceRequest {
+        transactional_id: .Some("txn-orders"),
+        acks: -1i16,
+        timeout_ms: 30_000i32,
+        topic_data: [
+            TopicProduceData {
+                name: "orders",
+                partition_data: [
+                    PartitionProduceData {
+                        index: 0i32,
+                        records: .Some(batch_bytes),
+                        tagged_fields: [],
+                    },
+                ],
+                tagged_fields: [],
+            },
+        ],
+        tagged_fields: [],
+    }
+    // Round-trip v3 (classic) and v9 (flexible)
+    let w3: Writer = Writer.new()
+    req.encode(mut w3, 3i16)?
+    let r3: Reader = Reader.new(w3.as_bytes())
+    assert ProduceRequest.decode(mut r3, 3i16)? == req
+    r3.ensure_empty()?
+
+    let w9: Writer = Writer.new()
+    req.encode(mut w9, 9i16)?
+    let r9: Reader = Reader.new(w9.as_bytes())
+    let dec9: ProduceRequest = ProduceRequest.decode(mut r9, 9i16)?
+    r9.ensure_empty()?
+    assert dec9 == req
+    // Decode embedded RecordBatch v2 and verify CRC32C
+    let .Some(raw_recs) = dec9.topic_data[0u64].partition_data[0u64].records else {
+        assert false
+        return
+    }
+    let rb_reader: Reader = Reader.new(raw_recs)
+    let rb: RecordBatch = RecordBatch.decode(mut rb_reader)?
+    assert rb.records.len() == 2u64
+
+    // ProduceResponse v8 (classic with record_errors) & v9 (flexible)
+    let resp: ProduceResponse = ProduceResponse {
+        responses: [
+            TopicProduceResponse {
+                name: "orders",
+                partition_responses: [
+                    PartitionProduceResponse {
+                        index: 0i32,
+                        error_code: 0i16,
+                        base_offset: 500i64,
+                        log_append_time_ms: -1i64,
+                        log_start_offset: 100i64,
+                        record_errors: [
+                            BatchIndexAndErrorMessage {
+                                batch_index: 1i32,
+                                batch_index_error_message: .Some("ok-note"),
+                                tagged_fields: [],
+                            },
+                        ],
+                        error_message: .None,
+                        tagged_fields: [],
+                    },
+                ],
+                tagged_fields: [],
+            },
+        ],
+        throttle_time_ms: 4i32,
+        tagged_fields: [],
+    }
+    let prw8: Writer = Writer.new()
+    resp.encode(mut prw8, 8i16)?
+    let prr8: Reader = Reader.new(prw8.as_bytes())
+    assert ProduceResponse.decode(mut prr8, 8i16)? == resp
+    prr8.ensure_empty()?
+
+    let prw9: Writer = Writer.new()
+    resp.encode(mut prw9, 9i16)?
+    let prr9: Reader = Reader.new(prw9.as_bytes())
+    assert ProduceResponse.decode(mut prr9, 9i16)? == resp
+    prr9.ensure_empty()?
+}
+
+test "fetch_v4_v11_v12_with_record_batch_and_tagged_fields_roundtrip" {
+    let freq12: FetchRequest = FetchRequest {
+        replica_id: -1i32,
+        max_wait_ms: 500i32,
+        min_bytes: 1i32,
+        max_bytes: 1_048_576i32,
+        isolation_level: 1i8,
+        session_id: 77i32,
+        session_epoch: 3i32,
+        topics: [
+            FetchTopic {
+                topic: "events",
+                partitions: [
+                    FetchPartition {
+                        partition: 0i32,
+                        current_leader_epoch: 5i32,
+                        fetch_offset: 1234i64,
+                        last_fetched_epoch: 4i32,
+                        log_start_offset: 0i64,
+                        partition_max_bytes: 65_536i32,
+                        tagged_fields: [],
+                    },
+                ],
+                tagged_fields: [],
+            },
+        ],
+        forgotten_topics_data: [
+            ForgottenTopic { topic: "old-topic", partitions: [0i32, 1i32], tagged_fields: [] },
+        ],
+        rack_id: "rack-a",
+        cluster_id: .Some("cid-12"),
+        tagged_fields: [],
+    }
+    let fw12: Writer = Writer.new()
+    freq12.encode(mut fw12, 12i16)?
+    let fr12: Reader = Reader.new(fw12.as_bytes())
+    assert FetchRequest.decode(mut fr12, 12i16)? == freq12
+    fr12.ensure_empty()?
+
+    // FetchResponse v11 (classic + preferred_read_replica + RecordBatch v2)
+    let bw: Writer = Writer.new()
+    RecordBatchEncoder.encode(mut bw, RecordBatchMeta.default(1234i64, 1_700_000_000_000i64), [
+        Record.new(0i32, 0i64, .Some([1u8, 2u8]), .Some([3u8, 4u8, 5u8])),
+    ])?
+    let batch_bytes: Vec<u8> = Writer.into_vec(move bw)
+
+    let fresp11: FetchResponse = FetchResponse {
+        throttle_time_ms: 0i32,
+        error_code: 0i16,
+        session_id: 77i32,
+        responses: [
+            FetchableTopicResponse {
+                topic: "events",
+                partitions: [
+                    FetchPartitionData {
+                        partition_index: 0i32,
+                        error_code: 0i16,
+                        high_watermark: 1235i64,
+                        last_stable_offset: 1235i64,
+                        log_start_offset: 100i64,
+                        diverging_epoch: .None,
+                        current_leader: .None,
+                        snapshot_id: .None,
+                        aborted_transactions: .Some([
+                            AbortedTransaction { producer_id: 50i64, first_offset: 1200i64, tagged_fields: [] },
+                        ]),
+                        preferred_read_replica: 2i32,
+                        records: .Some(batch_bytes.clone()),
+                        tagged_fields: [],
+                    },
+                ],
+                tagged_fields: [],
+            },
+        ],
+        tagged_fields: [],
+    }
+    let frw11: Writer = Writer.new()
+    fresp11.encode(mut frw11, 11i16)?
+    let frr11: Reader = Reader.new(frw11.as_bytes())
+    assert FetchResponse.decode(mut frr11, 11i16)? == fresp11
+    frr11.ensure_empty()?
+
+    // FetchResponse v12 (flexible with tagged fields 0, 1, 2)
+    let fresp12: FetchResponse = FetchResponse {
+        throttle_time_ms: 5i32,
+        error_code: 0i16,
+        session_id: 77i32,
+        responses: [
+            FetchableTopicResponse {
+                topic: "events",
+                partitions: [
+                    FetchPartitionData {
+                        partition_index: 0i32,
+                        error_code: 0i16,
+                        high_watermark: 1235i64,
+                        last_stable_offset: 1235i64,
+                        log_start_offset: 100i64,
+                        diverging_epoch: .Some(EpochEndOffset { epoch: 4i32, end_offset: 1230i64, tagged_fields: [] }),
+                        current_leader: .Some(LeaderIdAndEpoch { leader_id: 3i32, leader_epoch: 6i32, tagged_fields: [] }),
+                        snapshot_id: .Some(SnapshotId { end_offset: 500i64, epoch: 2i32, tagged_fields: [] }),
+                        aborted_transactions: .None,
+                        preferred_read_replica: -1i32,
+                        records: .Some(batch_bytes),
+                        tagged_fields: [],
+                    },
+                ],
+                tagged_fields: [],
+            },
+        ],
+        tagged_fields: [],
+    }
+    let frw12: Writer = Writer.new()
+    fresp12.encode(mut frw12, 12i16)?
+    let frr12: Reader = Reader.new(frw12.as_bytes())
+    assert FetchResponse.decode(mut frr12, 12i16)? == fresp12
+    frr12.ensure_empty()?
+}
+
+test "list_offsets_v1_v4_v7_roundtrip" {
+    let req7: ListOffsetsRequest = ListOffsetsRequest {
+        replica_id: -1i32,
+        isolation_level: 1i8,
+        topics: [
+            ListOffsetsTopic {
+                name: "metrics",
+                partitions: [
+                    ListOffsetsPartition { partition_index: 0i32, current_leader_epoch: 2i32, timestamp: -1i64, tagged_fields: [] },
+                ],
+                tagged_fields: [],
+            },
+        ],
+        tagged_fields: [],
+    }
+    let w7: Writer = Writer.new()
+    req7.encode(mut w7, 7i16)?
+    let r7: Reader = Reader.new(w7.as_bytes())
+    assert ListOffsetsRequest.decode(mut r7, 7i16)? == req7
+    r7.ensure_empty()?
+
+    // Classic v4
+    let w4: Writer = Writer.new()
+    req7.encode(mut w4, 4i16)?
+    let r4: Reader = Reader.new(w4.as_bytes())
+    assert ListOffsetsRequest.decode(mut r4, 4i16)? == req7
+    r4.ensure_empty()?
+
+    let resp7: ListOffsetsResponse = ListOffsetsResponse {
+        throttle_time_ms: 2i32,
+        topics: [
+            ListOffsetsTopicResponse {
+                name: "metrics",
+                partitions: [
+                    ListOffsetsPartitionResponse {
+                        partition_index: 0i32,
+                        error_code: 0i16,
+                        timestamp: 1_700_000_000_000i64,
+                        offset: 987_654i64,
+                        leader_epoch: 2i32,
+                        tagged_fields: [],
+                    },
+                ],
+                tagged_fields: [],
+            },
+        ],
+        tagged_fields: [],
+    }
+    let rw7: Writer = Writer.new()
+    resp7.encode(mut rw7, 7i16)?
+    let rr7: Reader = Reader.new(rw7.as_bytes())
+    assert ListOffsetsResponse.decode(mut rr7, 7i16)? == resp7
+    rr7.ensure_empty()?
+}
+
+test "offset_commit_v2_v7_v8_roundtrip" {
+    let req2: OffsetCommitRequest = OffsetCommitRequest {
+        group_id: "cg-payments",
+        generation_id: 5i32,
+        member_id: "member-a",
+        group_instance_id: .None,
+        retention_time_ms: 86_400_000i64,
+        topics: [
+            OffsetCommitRequestTopic {
+                name: "payments",
+                partitions: [
+                    OffsetCommitRequestPartition {
+                        partition_index: 0i32,
+                        committed_offset: 1001i64,
+                        committed_leader_epoch: -1i32,
+                        committed_metadata: .Some("checkpoint"),
+                        tagged_fields: [],
+                    },
+                ],
+                tagged_fields: [],
+            },
+        ],
+        tagged_fields: [],
+    }
+    let w2: Writer = Writer.new()
+    req2.encode(mut w2, 2i16)?
+    let r2: Reader = Reader.new(w2.as_bytes())
+    assert OffsetCommitRequest.decode(mut r2, 2i16)? == req2
+    r2.ensure_empty()?
+
+    // Flexible v8 with static group_instance_id & leader epoch
+    let req8: OffsetCommitRequest = OffsetCommitRequest {
+        group_id: "cg-payments",
+        generation_id: 6i32,
+        member_id: "member-a",
+        group_instance_id: .Some("static-inst-1"),
+        retention_time_ms: -1i64,
+        topics: [
+            OffsetCommitRequestTopic {
+                name: "payments",
+                partitions: [
+                    OffsetCommitRequestPartition {
+                        partition_index: 0i32,
+                        committed_offset: 2048i64,
+                        committed_leader_epoch: 9i32,
+                        committed_metadata: .None,
+                        tagged_fields: [],
+                    },
+                ],
+                tagged_fields: [],
+            },
+        ],
+        tagged_fields: [],
+    }
+    let w8: Writer = Writer.new()
+    req8.encode(mut w8, 8i16)?
+    let r8: Reader = Reader.new(w8.as_bytes())
+    assert OffsetCommitRequest.decode(mut r8, 8i16)? == req8
+    r8.ensure_empty()?
+
+    let resp8: OffsetCommitResponse = OffsetCommitResponse {
+        throttle_time_ms: 0i32,
+        topics: [
+            OffsetCommitResponseTopic {
+                name: "payments",
+                partitions: [
+                    OffsetCommitResponsePartition { partition_index: 0i32, error_code: 0i16, tagged_fields: [] },
+                ],
+                tagged_fields: [],
+            },
+        ],
+        tagged_fields: [],
+    }
+    let rw8: Writer = Writer.new()
+    resp8.encode(mut rw8, 8i16)?
+    let rr8: Reader = Reader.new(rw8.as_bytes())
+    assert OffsetCommitResponse.decode(mut rr8, 8i16)? == resp8
+    rr8.ensure_empty()?
+}
+
+test "offset_fetch_v1_v6_v8_roundtrip" {
+    // v6 flexible single-group
+    let req6: OffsetFetchRequest = OffsetFetchRequest {
+        group_id: "cg-1",
+        topics: .Some([
+            OffsetFetchRequestTopic { name: "t1", partition_indexes: [0i32, 1i32, 2i32], tagged_fields: [] },
+        ]),
+        groups: [],
+        require_stable: false,
+        tagged_fields: [],
+    }
+    let w6: Writer = Writer.new()
+    req6.encode(mut w6, 6i16)?
+    let r6: Reader = Reader.new(w6.as_bytes())
+    assert OffsetFetchRequest.decode(mut r6, 6i16)? == req6
+    r6.ensure_empty()?
+
+    // v8 batched groups
+    let req8: OffsetFetchRequest = OffsetFetchRequest {
+        group_id: "",
+        topics: .None,
+        groups: [
+            OffsetFetchRequestGroup {
+                group_id: "cg-1",
+                topics: .Some([
+                    OffsetFetchRequestTopic { name: "t1", partition_indexes: [0i32], tagged_fields: [] },
+                ]),
+                tagged_fields: [],
+            },
+            OffsetFetchRequestGroup {
+                group_id: "cg-2",
+                topics: .None,
+                tagged_fields: [],
+            },
+        ],
+        require_stable: true,
+        tagged_fields: [],
+    }
+    let w8: Writer = Writer.new()
+    req8.encode(mut w8, 8i16)?
+    let r8: Reader = Reader.new(w8.as_bytes())
+    assert OffsetFetchRequest.decode(mut r8, 8i16)? == req8
+    r8.ensure_empty()?
+
+    let resp8: OffsetFetchResponse = OffsetFetchResponse {
+        throttle_time_ms: 1i32,
+        topics: [],
+        error_code: 0i16,
+        groups: [
+            OffsetFetchResponseGroup {
+                group_id: "cg-1",
+                topics: [
+                    OffsetFetchResponseTopic {
+                        name: "t1",
+                        partitions: [
+                            OffsetFetchResponsePartition {
+                                partition_index: 0i32,
+                                committed_offset: 555i64,
+                                committed_leader_epoch: 4i32,
+                                metadata: .Some("m"),
+                                error_code: 0i16,
+                                tagged_fields: [],
+                            },
+                        ],
+                        tagged_fields: [],
+                    },
+                ],
+                error_code: 0i16,
+                tagged_fields: [],
+            },
+        ],
+        tagged_fields: [],
+    }
+    let rw8: Writer = Writer.new()
+    resp8.encode(mut rw8, 8i16)?
+    let rr8: Reader = Reader.new(rw8.as_bytes())
+    assert OffsetFetchResponse.decode(mut rr8, 8i16)? == resp8
+    rr8.ensure_empty()?
+}
+
+test "find_coordinator_v0_v3_v4_and_heartbeat_v0_v4_roundtrip" {
+    // FindCoordinator v3 (flexible single)
+    let fc_req3: FindCoordinatorRequest = FindCoordinatorRequest {
+        key: "group-alpha",
+        key_type: 0i8,
+        coordinator_keys: [],
+        tagged_fields: [],
+    }
+    let w3: Writer = Writer.new()
+    fc_req3.encode(mut w3, 3i16)?
+    let r3: Reader = Reader.new(w3.as_bytes())
+    assert FindCoordinatorRequest.decode(mut r3, 3i16)? == fc_req3
+    r3.ensure_empty()?
+
+    // FindCoordinator v4 (batched)
+    let fc_req4: FindCoordinatorRequest = FindCoordinatorRequest {
+        key: "",
+        key_type: 1i8,
+        coordinator_keys: ["txn-1", "txn-2"],
+        tagged_fields: [],
+    }
+    let w4: Writer = Writer.new()
+    fc_req4.encode(mut w4, 4i16)?
+    let r4: Reader = Reader.new(w4.as_bytes())
+    assert FindCoordinatorRequest.decode(mut r4, 4i16)? == fc_req4
+    r4.ensure_empty()?
+
+    let fc_resp4: FindCoordinatorResponse = FindCoordinatorResponse {
+        throttle_time_ms: 0i32,
+        error_code: 0i16,
+        error_message: .None,
+        node_id: 0i32,
+        host: "",
+        port: 0i32,
+        coordinators: [
+            Coordinator {
+                key: "txn-1",
+                node_id: 2i32,
+                host: "coord-2.internal",
+                port: 9092i32,
+                error_code: 0i16,
+                error_message: .None,
+                tagged_fields: [],
+            },
+        ],
+        tagged_fields: [],
+    }
+    let rw4: Writer = Writer.new()
+    fc_resp4.encode(mut rw4, 4i16)?
+    let rr4: Reader = Reader.new(rw4.as_bytes())
+    assert FindCoordinatorResponse.decode(mut rr4, 4i16)? == fc_resp4
+    rr4.ensure_empty()?
+
+    // Heartbeat v0 (classic) & v4 (flexible)
+    let hb_req4: HeartbeatRequest = HeartbeatRequest {
+        group_id: "group-alpha",
+        generation_id: 14i32,
+        member_id: "member-42",
+        group_instance_id: .Some("inst-42"),
+        tagged_fields: [],
+    }
+    let hbw: Writer = Writer.new()
+    hb_req4.encode(mut hbw, 4i16)?
+    let hbr: Reader = Reader.new(hbw.as_bytes())
+    assert HeartbeatRequest.decode(mut hbr, 4i16)? == hb_req4
+    hbr.ensure_empty()?
+
+    let hb_resp4: HeartbeatResponse = HeartbeatResponse {
+        throttle_time_ms: 3i32,
+        error_code: 0i16,
+        tagged_fields: [],
+    }
+    let hbrw: Writer = Writer.new()
+    hb_resp4.encode(mut hbrw, 4i16)?
+    let hbrr: Reader = Reader.new(hbrw.as_bytes())
+    assert HeartbeatResponse.decode(mut hbrr, 4i16)? == hb_resp4
+    hbrr.ensure_empty()?
+}
+
+test "unsupported_version_and_invalid_field_errors" {
+    let w: Writer = Writer.new()
+    let bad_v: bool = try {
+        ApiVersionsRequest.default().encode(mut w, 99i16)?
+        false
+    } catch {
+        KafkaError.UnsupportedVersion { api_key: 18i16, version: 99i16 } => true,
+        _ => ?,
+    }
+    assert bad_v
+
+    let bad_field: bool = try {
+        let req: HeartbeatRequest = HeartbeatRequest {
+            group_id: "g",
+            generation_id: 1i32,
+            member_id: "m",
+            group_instance_id: .Some("not-in-v0"),
+            tagged_fields: [],
+        }
+        req.encode(mut w, 0i16)?
+        false
+    } catch {
+        KafkaError.InvalidFieldForVersion { api_key: 12i16, version: 0i16 } => true,
+        _ => ?,
+    }
+    assert bad_field
+}
