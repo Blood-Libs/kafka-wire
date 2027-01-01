@@ -1,8 +1,18 @@
 # `kafka_wire` — Pure Blood Apache Kafka Binary Wire Protocol Codec
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/kafka-wire@v0.1.0 --name kafka_wire` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/kafka-wire/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/kafka-wire/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/kafka-wire@v0.1.0 --name kafka_wire`
+> **Docs & Benchmarks:** [blood-libs.github.io/kafka-wire/](https://blood-libs.github.io/kafka-wire/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Web, HTTP & Wire Protocols
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.234 ms | 0.405 ms | **Blood 1.73× faster** |
+| WASM32 `Oz` gz | 42.4 KiB | 650.3 KiB | -93% |
+| Native ELF / RSS | 221.3 KiB / 1928 KiB | 487.7 KiB / 2668 KiB | -55% ELF |
+| LLVM Tests | 28/28 passed (1.07s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Complete, sans-I/O, clean-room implementation of the **Apache Kafka Binary Wire Protocol** in pure
 **Blood `v0.0.26`** — covering **Request/Response Headers v0–v2**, **KIP-482 Flexible Versions**
