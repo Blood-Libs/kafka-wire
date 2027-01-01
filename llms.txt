@@ -1,0 +1,28 @@
+# kafka-wire (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) sans-I/O Apache Kafka binary wire protocol codec: classic & KIP-482 flexible headers/messages (9 core APIs) + zero-alloc KIP-98 RecordBatch v2 & CRC32C
+
+- Version: v0.1.0
+- Package name: kafka_wire
+- Install: `blood pkg add github:Blood-Libs/kafka-wire@v0.1.0 --name kafka_wire`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Wire & Network Protocols
+- Repository: https://github.com/Blood-Libs/kafka-wire
+- Docs: https://blood-libs.github.io/kafka-wire/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.234 ms vs Rust 0.405 ms (1.73x Rust/Blood)
+- WASM32: Blood 0.360 ms vs Rust 0.606 ms
+- Native ELF: Blood 221.2 KiB vs Rust 487.7 KiB (-55%)
+- Peak RSS: Blood 1928 KiB vs Rust 2668 KiB (-28%)
+
+## Modules (7 source files, 8232 LOC, 9 pub fn)
+- `error.blood` (529 LOC, 0 pub fn, 2 pub types)
+- `headers.blood` (611 LOC, 0 pub fn, 5 pub types)
+- `messages_broker.blood` (911 LOC, 0 pub fn, 11 pub types)
+- `messages_data.blood` (1085 LOC, 0 pub fn, 18 pub types)
+- `messages_groups.blood` (1228 LOC, 0 pub fn, 24 pub types)
+- `records.blood` (799 LOC, 0 pub fn, 21 pub types)
+- `wire.blood` (1414 LOC, 9 pub fn, 6 pub types)
